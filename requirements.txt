@@ -1,0 +1,21 @@
+# TradingSim dependencies
+# Install:  pip install -r requirements.txt
+
+# --- Simulator (FastAPI replay server) ---
+fastapi>=0.110,<1.0
+uvicorn>=0.27,<1.0
+
+# --- Data handling ---
+# pyarrow>=8 is REQUIRED: Data/download_day_databento.py relies on row-level
+# predicate pushdown in pq.read_table(filters=...). Older versions silently
+# ignore the filter and interleave every symbol in the file.
+pyarrow>=8,<22
+pandas>=2.0,<3.0
+numpy>=1.24,<3.0
+
+# --- Market data vendors ---
+databento>=0.34,<1.0
+yfinance>=0.2.40,<1.0
+
+# --- Live recording (Data/record_ibkr.py) ---
+ib_async>=1.0,<2.0

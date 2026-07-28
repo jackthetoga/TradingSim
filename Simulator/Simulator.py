@@ -15,19 +15,25 @@ Then open:
 
 from __future__ import annotations
 
+import os
 import json
 import time
 import asyncio
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 try:
@@ -38,15 +44,6 @@ except Exception:  # pragma: no cover
 
 APP = FastAPI()
 
-# Default data location (Databento parquet outputs)
-DATA_DIR_DEFAULT = Path("/Users/zizizink/Documents/TradingProject/databento_out")
-LOCAL_TZ_NAME_DEFAULT = "America/New_York"
-FIXED_PRICE_SCALE = 1_000_000_000  # legacy: Databento "fixed" price_type uses 1e9 scaling
-
-# Lightweight cache for the data catalog scan (prevents repeated heavy scans on page load / refresh).
-_CATALOG_CACHE: Dict[Tuple[str, str, int], Tuple[float, Dict[str, Any]]] = {}
-_CATALOG_CACHE_TTL_S = 5.0
-
 # Config persistence (saved to disk)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS_DIR = PROJECT_ROOT / "Configs"
@@ -56,6 +53,99 @@ CONFIGS_ALLOWED = {
     "commands": "commands.json",
     "settings": "settings.json",
 }
+
+# Default data location (Databento parquet outputs)
+DATA_DIR_DEFAULT = PROJECT_ROOT / "databento_out"
+LOCAL_TZ_NAME_DEFAULT = "America/New_York"
+FIXED_PRICE_SCALE = 1_000_000_000  # legacy: Databento "fixed" price_type uses 1e9 scaling
+
+# Lightweight cache for the data catalog scan (prevents repeated heavy scans on page load / refresh).
+_CATALOG_CACHE: Dict[Tuple[str, str, int], Tuple[float, Dict[str, Any]]] = {}
+_CATALOG_CACHE_TTL_S = 5.0
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+# Gap-fill sparse OHLCV at load time: forward-fill flat candles (o=h=l=c=prev close, v=0)
+# for buckets with no underlying activity, so charts advance continuously instead of
+# "freezing" during quiet tape. Interior gaps only (between the first and last real bar).
+# Disable with SIM_GAPFILL=0.
+GAPFILL_OHLCV = _env_flag("SIM_GAPFILL", True)
+
+# Replay stream: clamp the real (wall-clock) sleep between consecutive events so long dead
+# gaps fast-forward instead of pausing the UI for seconds. The playhead timestamp still jumps
+# to the true next event time; only the wall-clock wait is compressed. Disable by setting
+# SIM_MAX_IDLE_S=0 (or a large number).
+try:
+    MAX_IDLE_SLEEP_S_DEFAULT = float(os.environ.get("SIM_MAX_IDLE_S", "2.0"))
+except Exception:
+    MAX_IDLE_SLEEP_S_DEFAULT = 2.0
+
+# Upper bound on the replay speed multiplier. Beyond this the server produces events faster than any
+# browser can consume them, which shows up as a frozen UI rather than a fast replay.
+MAX_STREAM_SPEED = 1000.0
+
+# Roots that a client-supplied `data_dir` may resolve inside. Every data-reading endpoint accepted an
+# arbitrary filesystem path, so a request could enumerate and read any *.parquet on the machine (and
+# the error messages echoed absolute paths and column names back to the caller).
+DATA_DIR_ALLOWED_ROOTS = tuple(
+    p.resolve()
+    for p in (
+        DATA_DIR_DEFAULT,
+        PROJECT_ROOT / "Data",
+        *(Path(x).expanduser() for x in os.environ.get("SIM_DATA_ROOTS", "").split(os.pathsep) if x.strip()),
+    )
+)
+
+# Symbols and days are interpolated straight into filenames, so they are restricted to shapes that
+# cannot escape the data directory.
+_SYMBOL_RE = re.compile(r"[A-Za-z0-9.\-]{1,16}")
+_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _resolve_data_dir(data_dir: str) -> Path:
+    """Resolve a client-supplied data directory, rejecting anything outside the allowed roots."""
+    try:
+        candidate = Path(data_dir).expanduser().resolve()
+    except (OSError, RuntimeError) as e:
+        raise ValueError("invalid data_dir") from e
+    for root in DATA_DIR_ALLOWED_ROOTS:
+        if candidate == root or root in candidate.parents:
+            return candidate
+    raise ValueError(
+        "data_dir is outside the allowed roots. Set SIM_DATA_ROOTS to permit additional locations."
+    )
+
+
+def _validate_symbol(symbol: str) -> str:
+    s = str(symbol or "").strip().upper()
+    if not _SYMBOL_RE.fullmatch(s):
+        raise ValueError("symbol must be 1-16 characters of A-Z, 0-9, '.' or '-'")
+    return s
+
+
+def _validate_day(day: str) -> str:
+    d = str(day or "").strip()
+    if not _DAY_RE.fullmatch(d):
+        raise ValueError("day must be formatted YYYY-MM-DD")
+    try:
+        datetime.strptime(d, "%Y-%m-%d")
+    except ValueError as e:
+        raise ValueError("day is not a real calendar date") from e
+    return d
+
+
+def _validate_request_params(symbol: str, day: str, data_dir: str) -> Tuple[str, str, Path]:
+    """Validate the three parameters that every data endpoint interpolates into a file path."""
+    try:
+        return _validate_symbol(symbol), _validate_day(day), _resolve_data_dir(data_dir)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 INDEX_HTML = r"""
@@ -185,13 +275,10 @@ const DISK_COMMANDS = __DISK_COMMANDS__;
 const DISK_SETTINGS = __DISK_SETTINGS__;
 
 // ---------------- Windowing (drag/resize/popout) ----------------
-function ensureWorkspaceStyles(){
-  // convert panels into floating windows
-}
 
 // URL params
 const QS = new URLSearchParams(location.search);
-const POPOUT = QS.get('popout'); // l2 | tape | chart-<id>
+const POPOUT = QS.get('popout'); // l2 | tape | news | chart-<id> (any window id)
 
 function $(id){ return document.getElementById(id); }
 
@@ -334,8 +421,9 @@ function makeWindow({id, title, x, y, w, h, bodyHtml}){
       const wsH = ws?.clientHeight ?? 0;
       if (!Number.isFinite(wsW) || !Number.isFinite(wsH) || wsW <= 0 || wsH <= 0) return;
       const winW = parseInt(win.style.width, 10) || win.offsetWidth || 0;
-      const winH = parseInt(win.style.height, 10) || win.offsetHeight || 0;
-      // Keep at least part of the window accessible so it can't be "lost".
+      // Keep at least part of the window accessible so it can't be "lost". A window may hang off
+      // either side horizontally, but never above the top, where the title bar would be
+      // unreachable -- hence the asymmetry between minX and minY.
       const minVisibleX = 80;   // px of window that must remain visible horizontally
       const minVisibleY = 34;   // px (title bar) that must remain visible vertically
       let x = parseInt(win.style.left, 10) || 0;
@@ -564,11 +652,31 @@ style.textContent = `
   .cmdBtns { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   .badge { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; border:1px solid var(--grid); background: rgba(0,0,0,0.15); color: var(--muted); font-size:12px; font-weight:800; }
   .cmdFooter { position: sticky; bottom: 0; background: rgba(15,23,35,0.97); padding-top: 8px; }
+
+  /* Breaking News (replayed catalysts) */
+  .newsWrap { display:flex; flex-direction:column; gap:8px; height:100%; min-height:0; }
+  .newsTop { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .newsTitle { color: var(--muted); font-size: 12px; font-weight: 800; letter-spacing: 0.2px; }
+  .newsCount { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .newsList { flex:1 1 auto; min-height:0; overflow:auto; border:1px solid rgba(34,48,69,0.55); border-radius:10px; }
+  .newsEmpty { color: var(--muted); font-size: 12px; padding: 12px; }
+  .newsItem { padding:8px 10px; border-bottom:1px solid rgba(34,48,69,0.45); cursor:pointer; }
+  .newsItem:hover { background: rgba(255,255,255,0.03); }
+  .newsItem.fresh { animation: newsFlash 2.2s ease-out 1; }
+  @keyframes newsFlash { 0% { background: rgba(255,204,0,0.22); } 100% { background: transparent; } }
+  .newsItemHead { display:flex; gap:8px; align-items:baseline; }
+  .newsTime { color: var(--warn); font-weight:900; font-size:12px; font-variant-numeric: tabular-nums; white-space:nowrap; }
+  .newsHeadline { color: var(--fg); font-weight:800; font-size:13px; line-height:1.25; }
+  .newsMeta { color: var(--muted); font-size:11px; margin-top:3px; }
+  .newsBody { color: var(--fg); font-size:12px; margin-top:6px; line-height:1.35; display:none; white-space:pre-wrap; }
+  .newsItem.open .newsBody { display:block; }
+  .newsBody a, .newsMeta a { color:#6cb6ff; }
 `;
 document.head.appendChild(style);
 
 // ---------------- Replay globals ----------------
 let sseBookTape = null;
+let sseUnified = null; // single multiplexed stream (book + trades + candles for all chart TFs)
 let currentBook = {bids: [], asks: [], ts_event: null};
 let playheadNs = null; // authoritative "now" (monotonic; driven by incoming stream events)
 let loadedStartNs = null;    // snapshot anchor (requested time)
@@ -584,6 +692,20 @@ const SIM_SETTINGS_DEFAULTS = {
   allowShorting: false,
   buyingPowerEnabled: true,
   buyingPower: 1800,
+  // Execution realism: order-routing latency + size-based slippage.
+  latencyEnabled: true,
+  latencyMs: 150,            // ms between order intent and reaching the market
+  slippageEnabled: true,
+  slippageTicks: 1,          // base adverse ticks when sweeping past the visible book
+  // Costs. Without these a penny scalp on 1000 shares shows +$10 when it is really break-even,
+  // which systematically promotes strategies that lose money live.
+  feesEnabled: true,
+  commissionPerShare: 0.0006, // broker commission, $/share, charged on both sides
+  minCommission: 0,           // per-order floor ($); 0 = no floor
+  // Regulatory pass-throughs, SELL side only.
+  secFeeRate: 0.0000278,      // SEC Section 31 fee on sale principal
+  tafPerShare: 0.000166,      // FINRA Trading Activity Fee per share sold
+  tafMaxPerOrder: 8.30,       // TAF cap per order
 };
 let simSettings = null;
 
@@ -595,7 +717,45 @@ function _normalizeSimSettings(obj){
   out.buyingPowerEnabled = (obj.buyingPowerEnabled == null) ? out.buyingPowerEnabled : !!obj.buyingPowerEnabled;
   const bp = Number(obj.buyingPower);
   out.buyingPower = (Number.isFinite(bp) && bp >= 0) ? bp : out.buyingPower;
+  out.latencyEnabled = (obj.latencyEnabled == null) ? out.latencyEnabled : !!obj.latencyEnabled;
+  const lat = Number(obj.latencyMs);
+  out.latencyMs = (Number.isFinite(lat) && lat >= 0) ? lat : out.latencyMs;
+  out.slippageEnabled = (obj.slippageEnabled == null) ? out.slippageEnabled : !!obj.slippageEnabled;
+  const slip = Number(obj.slippageTicks);
+  out.slippageTicks = (Number.isFinite(slip) && slip >= 0) ? slip : out.slippageTicks;
+  out.feesEnabled = (obj.feesEnabled == null) ? out.feesEnabled : !!obj.feesEnabled;
+  for (const k of ['commissionPerShare','minCommission','secFeeRate','tafPerShare','tafMaxPerOrder']){
+    const v = Number(obj[k]);
+    if (Number.isFinite(v) && v >= 0) out[k] = v;
+  }
   return out;
+}
+
+function _feesEnabled(){
+  if (!simSettings) simSettings = loadSimSettings();
+  return !!simSettings.feesEnabled;
+}
+
+/**
+ * Round-turn cost of a single fill, in dollars.
+ *
+ * Commission applies to both sides; the SEC Section 31 fee and the FINRA TAF are sell-side only.
+ * The TAF cap is documented per ORDER but applied per fill here -- a deliberate simplification that
+ * errs toward slightly overstating cost, which is the safe direction for a practice account.
+ */
+function _feesForFill(side, qty, price){
+  if (!_feesEnabled()) return 0;
+  if (!simSettings) simSettings = loadSimSettings();
+  const q = Math.floor(Number(qty));
+  const px = Number(price);
+  if (!Number.isFinite(q) || q <= 0 || !Number.isFinite(px) || px <= 0) return 0;
+
+  let fee = Math.max(q * Number(simSettings.commissionPerShare || 0), Number(simSettings.minCommission || 0));
+  if (String(side || '').toUpperCase() === 'SELL') {
+    fee += (q * px) * Number(simSettings.secFeeRate || 0);
+    fee += Math.min(q * Number(simSettings.tafPerShare || 0), Number(simSettings.tafMaxPerOrder || Infinity));
+  }
+  return Number.isFinite(fee) ? fee : 0;
 }
 
 function loadSimSettings(){
@@ -633,7 +793,60 @@ function _buyingPower(){
   return (Number.isFinite(bp) && bp >= 0) ? bp : 0;
 }
 
-function _wouldGoShort(symbol, side, qty){
+// ---------------- Execution realism: latency + slippage ----------------
+function _latencyMs(){
+  if (!simSettings) simSettings = loadSimSettings();
+  const v = Number(simSettings.latencyMs);
+  return (Number.isFinite(v) && v >= 0) ? v : 0;
+}
+function _latencyEnabled(){
+  if (!simSettings) simSettings = loadSimSettings();
+  return !!simSettings.latencyEnabled && _latencyMs() > 0;
+}
+function _latencyNs(){ return Math.round(_latencyMs() * 1e6); }
+
+function _slippageEnabled(){
+  if (!simSettings) simSettings = loadSimSettings();
+  return !!simSettings.slippageEnabled;
+}
+function _slippageTicks(){
+  if (!simSettings) simSettings = loadSimSettings();
+  const v = Number(simSettings.slippageTicks);
+  return (Number.isFinite(v) && v >= 0) ? v : 0;
+}
+// US-equity minimum price increment (sub-dollar names trade in 1/100c).
+function _tickFor(px){ return (Number(px) >= 1) ? 0.01 : 0.0001; }
+
+// Two prices are "the same" if they are within half a tick. Prices are floats, so exact equality
+// is unreliable -- especially for sub-dollar names quoted to 4 decimals.
+function _samePx(a, b){
+  const x = Number(a), y = Number(b);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  return Math.abs(x - y) < (_tickFor(y) / 2);
+}
+
+// Is the replay actively streaming (so simulated market time is advancing)?
+function _replayLive(){ return (typeof isPaused !== 'undefined') ? !isPaused : false; }
+
+// Latency gate: an order can only interact with the market once the playhead
+// reaches its eligibility time (intent + routing latency). When the replay is
+// not streaming, time can't advance, so orders are treated as immediately live.
+function _orderActivated(order){
+  const elig = Number(order?.eligibleAtNs);
+  if (!Number.isFinite(elig)) return true;
+  const ph = Number(playheadNs);
+  if (!Number.isFinite(ph)) return true;
+  return ph >= elig;
+}
+
+// Eligibility timestamp for an order given its intent time.
+function _eligibleAtNs(intentNs){
+  const t = Number(intentNs);
+  if (!Number.isFinite(t)) return null;
+  return (_replayLive() && _latencyEnabled()) ? (t + _latencyNs()) : t;
+}
+
+function _wouldGoShort(symbol, side, qty, opts){
   const sym = String(symbol || '').toUpperCase();
   const s = String(side || '').toUpperCase();
   const q = Math.floor(Number(qty));
@@ -642,7 +855,38 @@ function _wouldGoShort(symbol, side, qty){
   const pos = positions?.get?.(sym);
   const sh = Number(pos?.shares ?? 0);
   if (!Number.isFinite(sh)) return true;
-  return (sh - q) < 0;
+  // Working SELL orders must be counted too: checking each order against the CURRENT position
+  // alone let N separate sells each pass individually, then all rest and all fill, taking the
+  // account short even with shorting disabled.
+  const excludeId = opts?.excludeOrderId ?? null;
+  let working = 0;
+  if (opts?.countWorking !== false) {
+    for (const o of orders.values()){
+      if (!o || o.id === excludeId) continue;
+      if (String(o.symbol).toUpperCase() !== sym) continue;
+      if (String(o.side).toUpperCase() !== 'SELL') continue;
+      if (o.status !== 'open' && o.status !== 'partial') continue;
+      if (o.cancelledAtNs != null) continue;
+      working += Math.max(0, _orderRemaining(o));
+    }
+  }
+  return (sh - working - q) < 0;
+}
+
+/**
+ * The type an order behaves as RIGHT NOW.
+ *
+ * `order.type` is immutable for the life of the order so that a rewind can reconstruct state.
+ * A triggered STOP acts as MKT and a triggered STOPLMT acts as LMT, but we derive that from the
+ * `triggered` flag instead of overwriting `type` -- overwriting destroyed the information needed
+ * to un-trigger an order when the replay clock moved back before its trigger.
+ */
+function _effectiveType(order){
+  const t = String(order?.type || '').toUpperCase();
+  if (!order?.triggered) return t;
+  if (t === 'STOP') return 'MKT';
+  if (t === 'STOPLMT') return 'LMT';
+  return t;
 }
 
 function _currentAskPx(){
@@ -677,13 +921,16 @@ function _calcLongSharesAfterFill(prevShares, buyQty){
   return { curLong, nextLong, deltaLong: Math.max(0, nextLong - curLong) };
 }
 
-function _openBuyNotional(sym){
+function _openBuyNotional(sym, excludeOrderId){
   // Conservative: sum remaining BUY order notional using their own limit/stop/current ask estimate.
   const symbol = String(sym || '').toUpperCase();
   if (!symbol) return 0;
   let sum = 0;
   for (const o of orders.values()){
     if (!o) continue;
+    // When re-checking an order that is already resting (e.g. a stop at trigger time), exclude it
+    // or its notional is counted twice -- once here and once as the incremental `add` below.
+    if (excludeOrderId != null && o.id === excludeOrderId) continue;
     if (String(o.symbol).toUpperCase() !== symbol) continue;
     if (o.status !== 'open' && o.status !== 'partial') continue;
     if (o.cancelledAtNs != null) continue;
@@ -710,7 +957,7 @@ function _longNotional(sym){
   return longSh * px;
 }
 
-function _wouldExceedBuyingPowerOnBuy({ symbol, qty, type, limitPx, stopPx }){
+function _wouldExceedBuyingPowerOnBuy({ symbol, qty, type, limitPx, stopPx, excludeOrderId }){
   if (!_buyingPowerEnabled()) return { ok: true };
   const sym = String(symbol || '').toUpperCase();
   const q = Math.floor(Number(qty));
@@ -726,7 +973,7 @@ function _wouldExceedBuyingPowerOnBuy({ symbol, qty, type, limitPx, stopPx }){
   if (px == null) return { ok: false, reason: 'Buying power check needs a price (book/last or limit/stop)' };
 
   const curLong = _longNotional(sym);
-  const openBuys = _openBuyNotional(sym);
+  const openBuys = _openBuyNotional(sym, excludeOrderId);
   const add = shCalc.deltaLong * px;
   const total = curLong + openBuys + add;
   const bp = _buyingPower();
@@ -737,79 +984,132 @@ function _wouldExceedBuyingPowerOnBuy({ symbol, qty, type, limitPx, stopPx }){
 }
 
 // Perf: coalesce bursty SSE events into a single render per animation frame.
-let _pendingBook = null;
-let _pendingTrades = [];
+//
+// Books and trades share ONE ordered queue. They used to be split into a single-slot `_pendingBook`
+// plus a trade array, and the book was applied BEFORE the trades were iterated -- so every trade in
+// a frame was classified and filled against a book snapshot timestamped after it. That is lookahead
+// on the fill path, and during a burst it spanned seconds. Keeping arrival order and advancing
+// `currentBook` only as each book event is reached makes each fill see the book of its own moment.
+let _pendingEvents = [];     // ordered: {k:'b'|'t', m}
 let _pendingMaxTs = null;
 let _replayFlushRaf = null;
+let _replayFlushTimer = null;
 const MAX_TAPE_RENDER_PER_FRAME = 120; // render cap; prevents DOM blowups during intense bursts
-const MAX_TRADES_PROCESS_PER_FRAME = 2000; // processing cap; prevents long JS tasks during bursts
+const MAX_EVENTS_PROCESS_PER_FRAME = 2000; // processing cap; prevents long JS tasks during bursts
+// Hard ceiling on the queue. requestAnimationFrame does not fire in a background tab while the SSE
+// stream keeps delivering, so without a cap the queue grew without bound and, on refocus, replayed
+// a multi-minute backlog against stale state.
+const MAX_PENDING_EVENTS = 20000;
+let _droppedEvents = 0;
+
+function _enqueueReplayEvent(kind, m){
+  if (_pendingEvents.length >= MAX_PENDING_EVENTS) {
+    // Drop the oldest: the newest state is what matters for a UI that has fallen behind.
+    _pendingEvents.shift();
+    _droppedEvents++;
+    if (_droppedEvents % 1000 === 1) {
+      try { setStatus(`Falling behind: dropped ${_droppedEvents} events (tab backgrounded or speed too high)`); } catch {}
+    }
+  }
+  _pendingEvents.push({k: kind, m});
+  const ts = Number(m?.ts_event);
+  if (Number.isFinite(ts)) _pendingMaxTs = (_pendingMaxTs == null) ? ts : Math.max(Number(_pendingMaxTs), ts);
+  _scheduleReplayFlush();
+}
 
 function _scheduleReplayFlush(){
-  if (_replayFlushRaf != null) return;
-  _replayFlushRaf = requestAnimationFrame(()=>{
-    _replayFlushRaf = null;
-    const book = _pendingBook;
-    const trades = _pendingTrades;
-    const maxTs = _pendingMaxTs;
-    _pendingBook = null;
-    _pendingTrades = [];
-    _pendingMaxTs = null;
+  if (_replayFlushRaf != null || _replayFlushTimer != null) return;
+  // In a hidden tab rAF never fires; fall back to a timer so the queue keeps draining.
+  if (typeof document !== 'undefined' && document.hidden) {
+    _replayFlushTimer = setTimeout(()=>{ _replayFlushTimer = null; _flushReplay(); }, 100);
+    return;
+  }
+  _replayFlushRaf = requestAnimationFrame(()=>{ _replayFlushRaf = null; _flushReplay(); });
+}
 
-    if (book) {
-      currentBook = book;
-      renderL2(currentBook);
+function _flushReplay(){
+  const events = _pendingEvents;
+  const maxTs = _pendingMaxTs;
+  _pendingEvents = [];
+  _pendingMaxTs = null;
+
+  let remainder = [];
+  let proc = events;
+  if (events.length > MAX_EVENTS_PROCESS_PER_FRAME) {
+    proc = events.slice(0, MAX_EVENTS_PROCESS_PER_FRAME);
+    remainder = events.slice(MAX_EVENTS_PROCESS_PER_FRAME);
+  }
+
+  const renderedTrades = [];
+  let sawBook = false;
+  let lastProcTs = null;
+
+  for (let i=0; i<proc.length; i++){
+    const ev = proc[i];
+    if (!ev || !ev.m) continue;
+    const m = ev.m;
+    const ts = Number(m.ts_event);
+    if (Number.isFinite(ts)) lastProcTs = ts;
+
+    if (ev.k === 'b') {
+      // Advance the book in order. Fills for later trades in this same frame now see it.
+      currentBook = m;
+      sawBook = true;
+      continue;
     }
 
-    let remainder = [];
-    let procTrades = trades;
-    if (Array.isArray(trades) && trades.length > MAX_TRADES_PROCESS_PER_FRAME) {
-      procTrades = trades.slice(0, MAX_TRADES_PROCESS_PER_FRAME);
-      remainder = trades.slice(MAX_TRADES_PROCESS_PER_FRAME);
-    }
-
-    if (Array.isArray(procTrades) && procTrades.length) {
-      // Process fills/chart logic in chronological order, but render tape (newest-first) in a bounded batch.
-      for (let i=0; i<procTrades.length; i++){
-        const tr = procTrades[i];
-        if (!tr) continue;
-        // Guard against rewinds (e.g., resume from an older playhead) which makes the tape "jump backwards".
-        if (lastTapeTsSeen != null && tr.ts_event < lastTapeTsSeen) continue;
-        lastTapeTsSeen = tr.ts_event;
-        lastTrade = tr;
-        try { maybeTriggerStopsFromTrade(tr); } catch {}
-        try { maybeFillFromTrade(tr); } catch {}
-        // drive higher-TF charts' in-progress bar close/high/low/volume in real-time
-        try {
-          for (const ch of charts.values()) {
-            updateChartFromTrade(ch, Number(tr.ts_event), Number(tr.price), Number(tr.size));
-          }
-        } catch {}
+    // Guard against rewinds (e.g., resume from an older playhead) which makes the tape "jump backwards".
+    if (lastTapeTsSeen != null && m.ts_event < lastTapeTsSeen) continue;
+    lastTapeTsSeen = m.ts_event;
+    lastTrade = m;
+    try { maybeTriggerStopsFromTrade(m); } catch {}
+    try { maybeFillFromTrade(m); } catch {}
+    // drive charts' in-progress bar close/high/low/volume in real-time
+    try {
+      for (const ch of charts.values()) {
+        updateChartFromTrade(ch, Number(m.ts_event), Number(m.price), Number(m.size));
       }
+    } catch {}
+    renderedTrades.push(m);
+  }
 
-      // Tape render: newest at top
-      const slice = procTrades.slice(-MAX_TAPE_RENDER_PER_FRAME);
-      slice.reverse(); // newest-first for appendTapeBatch
-      appendTapeBatch(slice);
-    }
+  if (sawBook) renderL2(currentBook);
+  if (renderedTrades.length) {
+    const slice = renderedTrades.slice(-MAX_TAPE_RENDER_PER_FRAME);
+    slice.reverse(); // newest-first for appendTapeBatch
+    appendTapeBatch(slice);
+  }
 
-    // Trading UI refresh once per frame (positions / working orders / etc.)
-    if (book || (Array.isArray(procTrades) && procTrades.length)) {
-      try { renderPositions(); } catch {}
-      try { maybeFillOrders(); } catch {}
-    }
+  // Trading UI refresh once per frame (positions / working orders / etc.)
+  if (sawBook || renderedTrades.length) {
+    try { maybeFillOrders(); } catch {}
+    _scheduleTradingRender();
+  }
 
-    // If we still have backlog, continue next frame to avoid freezing the UI.
-    if (Array.isArray(remainder) && remainder.length) {
-      _pendingTrades = remainder;
-      _pendingMaxTs = maxTs; // keep the "true" max so the final frame can advance playhead fully
-      // Advance playhead only to what we actually processed so state stays consistent.
-      const lastProcTs = procTrades?.length ? procTrades[procTrades.length-1]?.ts_event : (book?.ts_event ?? null);
-      if (lastProcTs != null) updatePlayhead(lastProcTs);
-      _scheduleReplayFlush();
-      return;
-    }
+  // If we still have backlog, continue next frame to avoid freezing the UI.
+  if (remainder.length) {
+    _pendingEvents = remainder.concat(_pendingEvents);
+    _pendingMaxTs = maxTs; // keep the "true" max so the final frame can advance playhead fully
+    // Advance playhead only to what we actually processed so state stays consistent.
+    if (lastProcTs != null) updatePlayhead(lastProcTs);
+    _scheduleReplayFlush();
+    return;
+  }
 
-    if (maxTs != null) updatePlayhead(maxTs);
+  if (maxTs != null) updatePlayhead(maxTs);
+}
+
+// Coalesce the three trading tables into one render per frame. _recordFill used to rebuild all
+// three (each an innerHTML rebuild of the whole dataset) on every fill, so one market order
+// sweeping ten levels triggered thirty full rebuilds -- on the hot path during bursts.
+let _tradingRenderRaf = null;
+function _scheduleTradingRender(){
+  if (_tradingRenderRaf != null) return;
+  _tradingRenderRaf = requestAnimationFrame(()=>{
+    _tradingRenderRaf = null;
+    try { renderPositions(); } catch {}
+    try { renderHistory(); } catch {}
+    try { renderOpenOrders(); } catch {}
   });
 }
 
@@ -875,19 +1175,132 @@ function updatePlayhead(ns){
     for (const ch of charts?.values?.() ?? []) {
       flushPendingCandles(ch);
     }
+    // Reveal any breaking-news headlines whose wire time we've now reached.
+    try { revealNews(playheadNs); } catch {}
   }
+}
+
+// ---------------- Breaking News (replayed catalysts) ----------------
+let newsItems = [];        // full day's items for current symbol/day (ascending ts)
+let newsRevealIdx = 0;     // count already revealed (ts <= playhead)
+let newsLoadToken = 0;     // guards against out-of-order async loads
+
+function initNewsWindow(){
+  const list = $('newsList');
+  if (!list) return;
+  // Expand/collapse an item's body on click.
+  list.addEventListener('click', (e)=>{
+    if (e.target && e.target.closest('a')) return; // let links work
+    const item = e.target.closest('.newsItem');
+    if (item) item.classList.toggle('open');
+  });
+}
+
+function _newsEmpty(msg){ return `<div class="newsEmpty">${msg}</div>`; }
+
+function _escHtml(s){
+  return String(s ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+/** Returns the URL only if it is http(s); otherwise null. Blocks javascript:/data: schemes. */
+function _safeHttpUrl(u){
+  const raw = String(u ?? '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw, window.location.origin);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : null;
+  } catch { return null; }
+}
+
+async function loadNews(){
+  const sym = String($('symbol')?.value ?? '').trim();
+  const day = String($('day')?.value ?? '').trim();
+  const list = $('newsList');
+  const count = $('newsCount');
+  newsItems = [];
+  newsRevealIdx = 0;
+  const token = ++newsLoadToken;
+  if (count) count.textContent = '';
+  if (list) list.innerHTML = _newsEmpty('Loading news…');
+  if (!sym || !day) { if (list) list.innerHTML = _newsEmpty('Set a symbol and day to load news.'); return; }
+  try {
+    const resp = await fetch(`/api/news?symbol=${encodeURIComponent(sym)}&day=${encodeURIComponent(day)}`);
+    const data = await resp.json();
+    if (token !== newsLoadToken) return; // a newer load superseded this one
+    if (!resp.ok) { if (list) list.innerHTML = _newsEmpty('News error: ' + _escHtml(data?.detail ?? 'failed')); return; }
+    newsItems = Array.isArray(data?.items) ? data.items : [];
+    newsRevealIdx = 0;
+    if (!newsItems.length) {
+      if (list) list.innerHTML = _newsEmpty(`No news on file for ${_escHtml(sym)} (${_escHtml(day)}).<br>Run <code>Data/download_news.py</code> to add headlines.`);
+    } else {
+      if (list) list.innerHTML = '';
+      if (count) count.textContent = `0 / ${newsItems.length}`;
+    }
+    // Reveal anything already behind the current anchor (mid-session load / popout).
+    revealNews(playheadNs ?? loadedStartNs);
+  } catch (e) {
+    if (token !== newsLoadToken) return;
+    if (list) list.innerHTML = _newsEmpty('News error: ' + _escHtml(e?.message ?? e));
+  }
+}
+
+function _renderNewsItem(it, fresh){
+  const t = nsToEtHms(Number(it.ts_ns));
+  // Escaping alone does not stop scheme abuse: a `javascript:` URL from the third-party news feed
+  // would render as a clickable link. Only http(s) is allowed through.
+  const safeUrl = _safeHttpUrl(it.url);
+  const link = safeUrl ? ` · <a href="${_escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">open</a>` : '';
+  const meta = `${_escHtml(it.source || '')}${link}`;
+  const body = it.body
+    ? `<div class="newsBody">${_escHtml(it.body)}${safeUrl ? `<br><a href="${_escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${_escHtml(safeUrl)}</a>` : ''}</div>`
+    : '';
+  const div = document.createElement('div');
+  div.className = 'newsItem' + (fresh ? ' fresh' : '');
+  div.innerHTML = `
+    <div class="newsItemHead">
+      <span class="newsTime">${t}</span>
+      <span class="newsHeadline">${_escHtml(it.headline)}</span>
+    </div>
+    <div class="newsMeta">${meta}</div>
+    ${body}
+  `;
+  return div;
+}
+
+function revealNews(ns){
+  if (ns == null || !newsItems.length) return;
+  const list = $('newsList');
+  const count = $('newsCount');
+  if (!list) return;
+  const fresh = newsRevealIdx > 0; // don't "flash" the backlog revealed at load time
+  let changed = false;
+  while (newsRevealIdx < newsItems.length && Number(newsItems[newsRevealIdx].ts_ns) <= Number(ns)) {
+    const node = _renderNewsItem(newsItems[newsRevealIdx], fresh);
+    list.insertBefore(node, list.firstChild); // newest on top
+    newsRevealIdx++;
+    changed = true;
+  }
+  if (changed && count) count.textContent = `${newsRevealIdx} / ${newsItems.length}`;
+}
+
+/** Re-render the revealed headline list so it contains exactly the items published at or before ns. */
+function resetNewsToTime(ns){
+  const list = $('newsList');
+  const count = $('newsCount');
+  if (!list) return;
+  list.innerHTML = '';
+  newsRevealIdx = 0;
+  if (ns == null || !newsItems.length) {
+    if (count) count.textContent = newsItems.length ? `0 / ${newsItems.length}` : '';
+    return;
+  }
+  revealNews(ns);
+  if (count) count.textContent = `${newsRevealIdx} / ${newsItems.length}`;
 }
 
 function resetTapeMonotonic(tsNs){
   lastTapeTsSeen = tsNs == null ? null : Number(tsNs);
 }
-
-// chart view state
-let zoom = 1.0;     // higher = more zoomed in (fewer candles visible)
-let pan = 0.0;      // 0..1 normalized offset from right edge
-let isDragging = false;
-let dragStartX = 0;
-let panStart = 0;
 
 function setErr(msg){ $('err').textContent = msg || ''; }
 function setStatus(msg){ $('status').textContent = msg || ''; }
@@ -943,14 +1356,18 @@ function fmtPx(p){
 function _roundTo(x, decimals){
   const d = Math.max(0, Math.floor(Number(decimals || 0)));
   const f = Math.pow(10, d);
-  // Add a tiny epsilon to reduce floating rounding artifacts (e.g. 1.005).
-  return Math.round((Number(x) + Number.EPSILON) * f) / f;
+  const v = Number(x);
+  if (!Number.isFinite(v)) return v;
+  // Scale BEFORE nudging: Number.EPSILON is the spacing of doubles near 1.0, which is far smaller
+  // than the representation error of a scaled price, so adding it to `v` directly was a no-op.
+  return Math.round(v * f * (1 + Number.EPSILON)) / f;
 }
-// Stocks >= $1: round to cents. Stocks < $1: round to mills.
+// Round to the venue's minimum price increment: cents at/above $1, 1/100c below it. This must match
+// _tickFor, or sub-dollar limits get rounded to a price that can never trade.
 function _roundLmtPx(px){
   const p = Number(px);
   if (!Number.isFinite(p)) return null;
-  const dec = (p < 1) ? 3 : 2;
+  const dec = (p < 1) ? 4 : 2;
   return { px: _roundTo(p, dec), dec };
 }
 function _applyLmtRoundingEl(el){
@@ -1393,8 +1810,8 @@ function tvInit(chart){
       chart.ohlcEl.textContent =
         `${nsToEt(tNs)}  O ${fmtPx(data.open)}  H ${fmtPx(data.high)}  L ${fmtPx(data.low)}  C ${fmtPx(data.close)}  V ${vv ?? ''}`;
     });
-  } catch (e) {
-    // non-fatal
+  } catch {
+    // non-fatal: the OHLC readout is cosmetic, the chart still works without it
   }
 
   // Load more history when the user scrolls near the start.
@@ -1716,13 +2133,13 @@ function tvRenderIndicators(chart){
 }
 
 function flushPendingCandles(chart){
-  if (!chart || chart.tf === '1s') return;
+  if (!chart) return;
   if (!chart.pendingCandles || chart.pendingCandles.size === 0) return;
   if (playheadNs == null) return;
   const tfn = tfNs(chart.tf);
   // Only apply candles that are fully in the past relative to the playhead.
   const ready = [];
-  for (const [t, c] of chart.pendingCandles.entries()){
+  for (const t of chart.pendingCandles.keys()){
     if (!Number.isFinite(t)) continue;
     if (Number(t) + tfn <= Number(playheadNs)) ready.push(Number(t));
   }
@@ -1765,7 +2182,7 @@ function _upsertCandleRaw(chart, c){
 }
 
 function updateChartFromTrade(chart, tsNs, price, size){
-  if (!chart || chart.tf === '1s') return;
+  if (!chart) return;
   if (!Number.isFinite(tsNs) || !Number.isFinite(price)) return;
   const tfn = tfNs(chart.tf);
   const bucket = Math.floor(tsNs / tfn) * tfn;
@@ -1794,143 +2211,6 @@ function updateChartFromTrade(chart, tsNs, price, size){
     flushPendingCandles(chart);
     return;
   }
-}
-
-// ---------------- Chart ----------------
-function resizeCanvas(){
-  const c = $('chart');
-  const rect = c.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  c.width = Math.floor(rect.width * dpr);
-  c.height = Math.floor(rect.height * dpr);
-  drawChart();
-}
-
-function visibleWindow(){
-  const n = candles.length;
-  if (n === 0) return {i0: 0, i1: 0};
-  const maxVisible = Math.max(20, Math.floor(240 / zoom));
-  const i1 = n - 1 - Math.floor(pan * Math.max(0, n - maxVisible));
-  const i0 = Math.max(0, i1 - maxVisible + 1);
-  return {i0, i1};
-}
-
-function drawChart(){
-  const c = $('chart');
-  const ctx = c.getContext('2d');
-  if (!ctx) return;
-  const dpr = window.devicePixelRatio || 1;
-  ctx.setTransform(1,0,0,1,0,0);
-  ctx.clearRect(0,0,c.width,c.height);
-  ctx.scale(dpr,dpr);
-  const w = c.getBoundingClientRect().width;
-  const h = c.getBoundingClientRect().height;
-
-  // background
-  ctx.fillStyle = '#0b1220';
-  ctx.fillRect(0,0,w,h);
-  ctx.strokeStyle = 'rgba(34,48,69,0.55)';
-  ctx.lineWidth = 1;
-  // reserve bottom area for volume bars
-  const volH = 110;
-  const priceH = h - volH;
-  const roundTick = (x, tick)=> Math.round(x / tick) * tick;
-  // divider
-  ctx.beginPath(); ctx.moveTo(0, priceH + 0.5); ctx.lineTo(w, priceH + 0.5); ctx.stroke();
-
-  if (candles.length === 0) return;
-  const {i0,i1} = visibleWindow();
-  const slice = candles.slice(i0, i1+1);
-  let lo = Infinity, hi = -Infinity;
-  for (const k of slice){ lo = Math.min(lo, k.l); hi = Math.max(hi, k.h); }
-  if (!isFinite(lo) || !isFinite(hi)) return;
-  if (hi === lo) {
-    // flat candle(s): create an artificial range so we still render candlesticks
-    const bump = Math.max(0.01, Math.abs(hi) * 0.001);
-    hi += bump;
-    lo -= bump;
-  }
-
-  const pad = (hi-lo) * 0.08;
-  lo -= pad; hi += pad;
-
-  const pxY = (p)=> priceH - ((p - lo) / (hi - lo)) * (priceH - 22) - 12;
-  const n = slice.length;
-  const candleW = Math.max(3, Math.floor((w - 60) / n));
-  const x0 = 50;
-
-  // y-axis labels + gridlines (align labels to lines, round to nearest 5 cents)
-  ctx.fillStyle = 'rgba(154,164,178,0.92)';
-  ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
-  ctx.textBaseline = 'middle';
-  for (let i=0;i<=5;i++){
-    const p = roundTick(lo + (i/5)*(hi-lo), 0.05);
-    const y = Math.floor(pxY(p)) + 0.5;
-    // gridline at exact label position
-    ctx.strokeStyle = 'rgba(34,48,69,0.55)';
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-    // label close to the line for easy association
-    const label = p.toFixed(2);
-    const padX = 6, padY = 2;
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(11,18,32,0.75)';
-    ctx.fillRect(4, y - 7 - padY, tw + padX*2, 14 + padY*2);
-    ctx.fillStyle = 'rgba(154,164,178,0.92)';
-    ctx.fillText(label, 4 + padX, y);
-  }
-  ctx.textBaseline = 'alphabetic';
-
-  // candles
-  for (let i=0;i<n;i++){
-    const k = slice[i];
-    const x = x0 + i*candleW;
-    const yH = pxY(k.h), yL = pxY(k.l), yO = pxY(k.o), yC = pxY(k.c);
-    const up = k.c >= k.o;
-    ctx.strokeStyle = up ? 'rgba(37,211,102,0.9)' : 'rgba(255,77,77,0.9)';
-    ctx.fillStyle = up ? 'rgba(37,211,102,0.55)' : 'rgba(255,77,77,0.55)';
-    // wick
-    ctx.beginPath();
-    ctx.moveTo(x + candleW/2, yH);
-    ctx.lineTo(x + candleW/2, yL);
-    ctx.stroke();
-    // body
-    const top = Math.min(yO,yC);
-    const bot = Math.max(yO,yC);
-    const bh = Math.max(1, bot-top);
-    ctx.fillRect(x+1, top, candleW-2, bh);
-  }
-
-  // volume bars
-  let vmax = 0;
-  for (const k of slice) vmax = Math.max(vmax, k.v || 0);
-  const vY0 = priceH + 8;
-  const vH = volH - 18;
-  for (let i=0;i<n;i++){
-    const k = slice[i];
-    const x = x0 + i*candleW;
-    const up = k.c >= k.o;
-    const vh = vmax > 0 ? Math.max(1, Math.floor((k.v / vmax) * vH)) : 1;
-    ctx.fillStyle = up ? 'rgba(37,211,102,0.55)' : 'rgba(255,77,77,0.55)';
-    ctx.fillRect(x+2, vY0 + (vH - vh), Math.max(1, candleW-4), vh);
-  }
-  ctx.fillStyle = 'rgba(154,164,178,0.9)';
-  ctx.fillText(`Vol (max ${vmax})`, 6, priceH + 18);
-
-  // x-axis time labels (few)
-  ctx.fillStyle = 'rgba(154,164,178,0.9)';
-  const steps = 4;
-  for (let i=0;i<=steps;i++){
-    const idx = Math.floor(i0 + (i/steps)*(i1-i0));
-    const t = candles[idx]?.t;
-    if (!t) continue;
-    const label = nsToEt(t).slice(11,19); // HH:MM:SS (ET)
-    const x = x0 + (idx - i0) * candleW;
-    ctx.fillText(label, x, h - 6);
-  }
-
-  // HUD
-  const last = candles[candles.length-1];
-  $('hud').textContent = last ? `Last: ${fmtPx(last.c)} @ ${nsToEt(last.t).slice(11,19)} ET` : '';
 }
 
 // Chart manager (multiple charts)
@@ -2090,10 +2370,6 @@ let _orderSeq = 0;
 let _fillSeq = 0;
 const orders = new Map(); // id -> order
 let fills = []; // newest last; each: {id, orderId, ts_ns, symbol, side, qty, price, type}
-
-// partial fill tuning (simple + deterministic)
-const TAKE_PARTICIPATION = 0.85;    // aggressive fills vs book liquidity
-const PASSIVE_PARTICIPATION = 0.40; // passive limit fills vs prints at our price (after queueAhead clears)
 
 // ---------------- Layout persistence ----------------
 const LAYOUT_STORAGE_KEY = 'sim-layout-v1';
@@ -2542,7 +2818,6 @@ function _tokenizeExpr(src){
   const isWS = (c)=> /\s/.test(c);
   const isNumStart = (c)=> (/\d/.test(c) || (c === '.' && i+1 < s.length && /\d/.test(s[i+1])));
   const isIdStart = (c)=> /[A-Za-z_$]/.test(c);
-  const isIdCont = (c)=> /[A-Za-z0-9_]/.test(c);
   while (i < s.length){
     const c = s[i];
     if (isWS(c)) { i++; continue; }
@@ -2919,12 +3194,12 @@ function renderHotkeys(){
     if (q && !text.includes(q)) continue;
     rows.push(`
       <tr>
-        <td><div style="font-weight:900;">${c.label}</div><div class="entryHint">${c.id}</div></td>
-        <td>${binding ? `<span class="hkBadge">${binding}</span>` : `<span class="entryHint">(unbound)</span>`}</td>
-        <td>${hkTab.toUpperCase()}</td>
+        <td><div style="font-weight:900;">${_escHtml(c.label)}</div><div class="entryHint">${_escHtml(c.id)}</div></td>
+        <td>${binding ? `<span class="hkBadge">${_escHtml(binding)}</span>` : `<span class="entryHint">(unbound)</span>`}</td>
+        <td>${_escHtml(hkTab.toUpperCase())}</td>
         <td style="display:flex; gap:8px; justify-content:flex-end;">
-          <button class="wbtn" data-act="rec" data-cmd="${c.id}">Record</button>
-          <button class="wbtn" data-act="clr" data-cmd="${c.id}">Clear</button>
+          <button class="wbtn" data-act="rec" data-cmd="${_escHtml(c.id)}">Record</button>
+          <button class="wbtn" data-act="clr" data-cmd="${_escHtml(c.id)}">Clear</button>
         </td>
       </tr>
     `);
@@ -3051,6 +3326,38 @@ function makeSettingsHtml(){
             <div class="setHint">
               When enabled, BUY orders that would increase net long exposure above this limit are rejected (uses best-effort estimates).
             </div>
+            <div style="height:14px;"></div>
+            <div style="height:1px; background: rgba(34,48,69,0.65);"></div>
+            <div style="height:14px;"></div>
+            <div style="color:var(--muted); font-size:12px; font-weight:900;">Execution Realism</div>
+            <div style="height:10px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              <input type="checkbox" id="set-latency-enabled"/>
+              Simulate order-routing latency
+            </label>
+            <div style="height:8px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              Latency (ms)
+              <input id="set-latency-ms" class="num" type="number" min="0" step="10" value="150" style="width:120px;"/>
+            </label>
+            <div style="height:8px;"></div>
+            <div class="setHint">
+              Orders match the book as it actually is <em>latency</em> ms after you click — not the price you saw. Punishes chasing fast movers.
+            </div>
+            <div style="height:14px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              <input type="checkbox" id="set-slippage-enabled"/>
+              Simulate size-based slippage
+            </label>
+            <div style="height:8px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              Base slippage (ticks)
+              <input id="set-slippage-ticks" class="num" type="number" min="0" step="1" value="1" style="width:120px;"/>
+            </label>
+            <div style="height:8px;"></div>
+            <div class="setHint">
+              Market orders that exhaust the visible Level 2 book sweep deeper at a worse price. Slippage scales with how far your size exceeds displayed depth.
+            </div>
           </div>
         </div>
         <div class="setPane" id="set-pane-layout" style="display:none;">
@@ -3150,6 +3457,60 @@ function initSettingsWindow(){
       saveSimSettings();
       setStatus(`Buying power set to $${Number(simSettings.buyingPower).toFixed(0)}`);
     });
+
+    // Execution realism: latency
+    const latOn = document.getElementById('set-latency-enabled');
+    const latEl = document.getElementById('set-latency-ms');
+    if (latOn) latOn.checked = !!simSettings.latencyEnabled;
+    if (latEl) latEl.value = String(Number.isFinite(Number(simSettings.latencyMs)) ? Number(simSettings.latencyMs) : 150);
+    const syncLatUi = ()=>{
+      const on = !!latOn?.checked;
+      if (latEl) latEl.disabled = !on;
+      latEl?.classList?.toggle?.('entryDisabled', !on);
+    };
+    syncLatUi();
+    latOn?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      simSettings.latencyEnabled = !!latOn.checked;
+      saveSimSettings();
+      syncLatUi();
+      setStatus(simSettings.latencyEnabled ? 'Order latency enabled' : 'Order latency disabled');
+    });
+    latEl?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      const v = Number(latEl.value);
+      simSettings.latencyMs = (Number.isFinite(v) && v >= 0) ? v : 150;
+      latEl.value = String(simSettings.latencyMs);
+      saveSimSettings();
+      setStatus(`Order latency set to ${Number(simSettings.latencyMs).toFixed(0)}ms`);
+    });
+
+    // Execution realism: slippage
+    const slipOn = document.getElementById('set-slippage-enabled');
+    const slipEl = document.getElementById('set-slippage-ticks');
+    if (slipOn) slipOn.checked = !!simSettings.slippageEnabled;
+    if (slipEl) slipEl.value = String(Number.isFinite(Number(simSettings.slippageTicks)) ? Number(simSettings.slippageTicks) : 1);
+    const syncSlipUi = ()=>{
+      const on = !!slipOn?.checked;
+      if (slipEl) slipEl.disabled = !on;
+      slipEl?.classList?.toggle?.('entryDisabled', !on);
+    };
+    syncSlipUi();
+    slipOn?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      simSettings.slippageEnabled = !!slipOn.checked;
+      saveSimSettings();
+      syncSlipUi();
+      setStatus(simSettings.slippageEnabled ? 'Size-based slippage enabled' : 'Size-based slippage disabled');
+    });
+    slipEl?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      const v = Number(slipEl.value);
+      simSettings.slippageTicks = (Number.isFinite(v) && v >= 0) ? v : 1;
+      slipEl.value = String(simSettings.slippageTicks);
+      saveSimSettings();
+      setStatus(`Base slippage set to ${Number(simSettings.slippageTicks)} tick(s)`);
+    });
   } catch {}
   document.getElementById('layoutSaveAs')?.addEventListener('click', async (e)=>{
     e.preventDefault();
@@ -3214,9 +3575,11 @@ function renderCommands(){
     const id = String(c.id||'');
     const name = String(c.name||id);
     const on = (id === cmdSelectedId);
-    rows.push(`<div class="cmdItem ${on?'on':''}" data-id="${id}">
-      <div class="cmdName">${name}</div>
-      <div class="cmdSub">das:${id}</div>
+    // Command names and ids are user-authored and persist to Configs/commands.json, so an
+    // unescaped value here is stored XSS that reloads for every tab.
+    rows.push(`<div class="cmdItem ${on?'on':''}" data-id="${_escHtml(id)}">
+      <div class="cmdName">${_escHtml(name)}</div>
+      <div class="cmdSub">das:${_escHtml(id)}</div>
     </div>`);
   }
   list.innerHTML = rows.join('') || `<div class="cmdItem"><div class="cmdSub">No commands yet. Click “New”.</div></div>`;
@@ -3447,7 +3810,8 @@ function renderPositions(){
       : null;
 
     const cell = (k)=>{
-      if (k === 'ticker') return String(symbol);
+      // The symbol comes from a free-text input, so it must be escaped before reaching innerHTML.
+      if (k === 'ticker') return _escHtml(symbol);
       if (k === 'shares') return String(sh);
       if (k === 'cost') return (cost == null || !Number.isFinite(cost)) ? '' : cost.toFixed(4);
       if (k === 'last') return (lastPx == null || !Number.isFinite(lastPx)) ? '' : lastPx.toFixed(4);
@@ -3562,12 +3926,12 @@ function renderHistory(){
     rows.push(`
       <tr>
         <td>${t}</td>
-        <td>${String(f.symbol)}</td>
-        <td>${String(f.side)}</td>
-        <td>${String(f.qty)}</td>
+        <td>${_escHtml(f.symbol)}</td>
+        <td>${_escHtml(f.side)}</td>
+        <td>${String(Number(f.qty) || 0)}</td>
         <td>${Number(f.price).toFixed(4)}</td>
-        <td>${String(f.type)}</td>
-        <td>${String(f.orderId)}</td>
+        <td>${_escHtml(f.type)}</td>
+        <td>${_escHtml(f.orderId)}</td>
         <td>${rp}</td>
       </tr>
     `);
@@ -3644,17 +4008,17 @@ function renderOpenOrders(){
     rows.push(`
       <tr>
         <td>${t}</td>
-        <td>${String(o.id)}</td>
-        <td>${String(o.symbol)}</td>
-        <td>${String(o.side)}</td>
-        <td>${String(o.type)}</td>
-        <td>${String(o.qty)}</td>
-        <td>${String(o.filledQty ?? 0)}</td>
+        <td>${_escHtml(o.id)}</td>
+        <td>${_escHtml(o.symbol)}</td>
+        <td>${_escHtml(o.side)}</td>
+        <td>${_escHtml(_effectiveType(o))}</td>
+        <td>${String(Number(o.qty) || 0)}</td>
+        <td>${String(Number(o.filledQty) || 0)}</td>
         <td>${String(rem)}</td>
         <td>${stop}</td>
         <td>${lim}</td>
-        <td>${String(o.status)}</td>
-        <td><button class="wbtn" data-act="cancel" data-oid="${String(o.id)}" style="padding:4px 8px;">Cancel</button></td>
+        <td>${_escHtml(o.status)}</td>
+        <td><button class="wbtn" data-act="cancel" data-oid="${_escHtml(o.id)}" style="padding:4px 8px;">Cancel</button></td>
       </tr>
     `);
   }
@@ -3672,7 +4036,7 @@ function renderOpenOrders(){
 
 function _posGet(symbol){
   const key = String(symbol || '').toUpperCase();
-  if (!positions.has(key)) positions.set(key, { shares: 0, avgCost: null, realized: 0 });
+  if (!positions.has(key)) positions.set(key, { shares: 0, avgCost: null, realized: 0, fees: 0 });
   return positions.get(key);
 }
 
@@ -3683,11 +4047,18 @@ function _applyFillToPositions(fill){
   const side = String(fill.side || 'BUY').toUpperCase();
   if (!sym || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(px) || px <= 0) return { realized: null };
 
+  const feeRaw = Number(fill.fee);
+  const fee = Number.isFinite(feeRaw) ? feeRaw : 0;
   const pos = _posGet(sym);
   const prevSh = Number(pos.shares || 0);
   const prevCost = (pos.avgCost == null) ? null : Number(pos.avgCost);
   const delta = (side === 'BUY') ? qty : -qty;
   const nextSh = prevSh + delta;
+
+  // Fees are a cost on EVERY fill, including opening ones. Booking them into realized P&L (rather
+  // than into avgCost) keeps the cost basis a true price and matches how a broker reports them.
+  pos.fees = Number(pos.fees || 0) + fee;
+  if (fee !== 0) pos.realized = Number(pos.realized || 0) - fee;
 
   let realized = 0;
   if (prevSh === 0 || prevCost == null || !Number.isFinite(prevCost)) {
@@ -3718,7 +4089,9 @@ function _applyFillToPositions(fill){
       pos.avgCost = prevCost;
     }
   }
-  return { realized };
+  // Reported realized for the fill is net of its own cost, so the history column and the position
+  // total agree.
+  return { realized: realized - fee, gross: realized, fee };
 }
 
 function _bestPxForMarket(side){
@@ -3752,10 +4125,43 @@ function _canFillLimitNow(order){
   return null;
 }
 
+/**
+ * Last-line risk gate, applied to EVERY fill regardless of which path produced it.
+ *
+ * Placement-time checks alone were insufficient: several orders could each pass individually
+ * against the current position, then all rest and all fill, jointly breaching the limit.
+ * Returns the (possibly reduced) quantity that may fill, or 0 to block it entirely.
+ */
+function _permittedFillQty(order, price, qty){
+  const q = Math.floor(Number(qty));
+  if (!Number.isFinite(q) || q <= 0) return 0;
+  const sym = String(order?.symbol || '').toUpperCase();
+  const side = String(order?.side || '').toUpperCase();
+
+  if (side === 'SELL' && !_allowShorting()) {
+    const pos = positions?.get?.(sym);
+    const sh = Math.max(0, Number(pos?.shares ?? 0));
+    // Only the shares actually held may be sold; trim rather than reject so a partially
+    // fillable sell still reduces the position.
+    if (sh <= 0) return 0;
+    return Math.min(q, sh);
+  }
+
+  if (side === 'BUY') {
+    const chk = _wouldExceedBuyingPowerOnBuy({
+      symbol: sym, qty: q, type: 'LMT', limitPx: price, excludeOrderId: order?.id,
+    });
+    if (!chk.ok) return 0;
+  }
+  return q;
+}
+
+/** Records a fill. Returns the quantity actually filled (0 if the risk gate blocked it). */
 function _recordFill(order, price, fillQty, ts_ns){
-  const qty = Math.floor(Number(fillQty));
   const px = Number(price);
-  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(px) || px <= 0) return;
+  const qty = _permittedFillQty(order, px, fillQty);
+  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(px) || px <= 0) return 0;
+  const fee = _feesForFill(order.side, qty, px);
   const fill = {
     id: `F${++_fillSeq}`,
     orderId: order.id,
@@ -3764,7 +4170,8 @@ function _recordFill(order, price, fillQty, ts_ns){
     side: order.side,
     qty,
     price: px,
-    type: order.type,
+    type: _effectiveType(order),
+    fee,
     realized: null,
   };
   const r = _applyFillToPositions(fill);
@@ -3774,9 +4181,8 @@ function _recordFill(order, price, fillQty, ts_ns){
   const rem = _orderRemaining(order);
   order.status = rem === 0 ? 'filled' : 'partial';
   orders.set(order.id, order);
-  renderPositions();
-  renderHistory();
-  renderOpenOrders();
+  _scheduleTradingRender();
+  return qty;
 }
 
 function maybeTriggerStopsFromTrade(tr){
@@ -3790,6 +4196,7 @@ function maybeTriggerStopsFromTrade(tr){
       if (!o) return false;
       const t = String(o.type || '').toUpperCase();
       if (t !== 'STOP' && t !== 'STOPLMT') return false;
+      if (o.triggered) return false; // already fired; now behaves as MKT/LMT
       if (o.status !== 'open' && o.status !== 'partial') return false;
       if (o.cancelledAtNs != null) return false;
       if (!Number.isFinite(Number(o.stopPx))) return false;
@@ -3807,7 +4214,7 @@ function maybeTriggerStopsFromTrade(tr){
     // Buying power check at trigger-time for BUY stops/stop-limits (best-effort)
     if (side === 'BUY') {
       const rem = _orderRemaining(o);
-      const chk = _wouldExceedBuyingPowerOnBuy({ symbol: o.symbol, qty: rem, type: o.type, limitPx: o.limitPx, stopPx: o.stopPx });
+      const chk = _wouldExceedBuyingPowerOnBuy({ symbol: o.symbol, qty: rem, type: o.type, limitPx: o.limitPx, stopPx: o.stopPx, excludeOrderId: o.id });
       if (!chk.ok) {
         o.status = 'rejected';
         orders.set(o.id, o);
@@ -3820,7 +4227,7 @@ function maybeTriggerStopsFromTrade(tr){
     // Enforce no-shorting at trigger time too (positions could have changed since placement).
     if (!_allowShorting() && side === 'SELL') {
       const rem = _orderRemaining(o);
-      if (_wouldGoShort(o.symbol, 'SELL', rem)) {
+      if (_wouldGoShort(o.symbol, 'SELL', rem, { excludeOrderId: o.id })) {
         o.status = 'rejected';
         orders.set(o.id, o);
         renderOpenOrders();
@@ -3829,15 +4236,19 @@ function maybeTriggerStopsFromTrade(tr){
       }
     }
 
-    // Promote STOP -> MKT, STOPLMT -> LMT
-    const t = String(o.type || '').toUpperCase();
+    // Activate: a triggered STOP behaves as MKT, a triggered STOPLMT as LMT. We set a flag rather
+    // than overwriting o.type so the trigger can be undone on rewind. The routing-latency clock
+    // starts at the trigger (a stop only "exists" as a live order once it fires).
+    o.triggered = true;
     o.triggeredAtNs = ts;
-    if (t === 'STOP') o.type = 'MKT';
-    if (t === 'STOPLMT') o.type = 'LMT';
+    o.eligibleAtNs = _eligibleAtNs(ts);
     orders.set(o.id, o);
 
+    // If still in-flight (latency), let maybeFillOrders fill it once the playhead reaches eligibility.
+    if (!_orderActivated(o)) { renderOpenOrders(); continue; }
+
     // Try to fill immediately if it became aggressive/marketable.
-    if (String(o.type).toUpperCase() === 'MKT') {
+    if (_effectiveType(o) === 'MKT') {
       const filled = _sweepAgainstBook(o, ts);
       if (filled === 0) {
         const mpx = _bestPxForMarket(side);
@@ -3845,7 +4256,7 @@ function maybeTriggerStopsFromTrade(tr){
       }
       continue;
     }
-    if (String(o.type).toUpperCase() === 'LMT') {
+    if (_effectiveType(o) === 'LMT') {
       const ok = _canFillLimitNow(o);
       if (ok) _sweepAgainstBook(o, ts);
       else {
@@ -3859,6 +4270,7 @@ function maybeTriggerStopsFromTrade(tr){
           if (Number.isFinite(pxx) && Number.isFinite(sz) && sz > 0 && pxx === lim) { qa = sz; break; }
         }
         o.queueAhead = qa;
+        o.passive = true; // triggered stop-limit that landed passive: prints only, behind the queue
         orders.set(o.id, o);
         renderOpenOrders();
       }
@@ -3872,7 +4284,7 @@ function _sweepAgainstBook(order, ts_ns){
   let rem = _orderRemaining(order);
   if (rem <= 0) return 0;
   const side = String(order.side).toUpperCase();
-  const type = String(order.type).toUpperCase();
+  const type = _effectiveType(order);
   const lim = (type === 'LMT') ? Number(order.limitPx) : null;
 
   const levels = (side === 'BUY') ? (currentBook?.asks || []) : (currentBook?.bids || []);
@@ -3886,13 +4298,49 @@ function _sweepAgainstBook(order, ts_ns){
       if (side === 'BUY' && px > lim) break;
       if (side === 'SELL' && px < lim) break;
     }
-    const avail = Math.max(0, Math.floor(sz * TAKE_PARTICIPATION));
+    // An aggressive order that sweeps a level gets the size displayed there. Capping at a fraction
+    // left a permanent residue that re-swept the same level on the next frame, extracting far more
+    // liquidity over time than ever existed.
+    const avail = Math.max(0, sz);
     if (avail <= 0) continue;
     const q = Math.min(rem, avail);
-    _recordFill(order, px, q, ts_ns);
-    rem -= q;
-    filled += q;
+    // Use the ACTUAL filled quantity: the risk gate in _recordFill may trim or block it, and
+    // assuming `q` filled would corrupt the remaining-quantity accounting.
+    const got = _recordFill(order, px, q, ts_ns);
+    if (got <= 0) break;
+    rem -= got;
+    filled += got;
   }
+
+  // Size-based slippage: a market order that exhausts the visible top-10 book must
+  // sweep deeper, hidden liquidity at progressively worse prices. We model that tail
+  // deterministically: the further your remaining size exceeds the displayed depth,
+  // the more ticks of slippage. Limit orders are never slipped past their limit (the
+  // loop above already respects `lim`), so this only applies to true market orders.
+  if (rem > 0 && type === 'MKT' && _slippageEnabled() && levels.length > 0) {
+    let visDepth = 0;
+    for (const lv of levels){
+      const z = Math.floor(Number(lv?.[1] ?? 0));
+      if (z > 0) visDepth += z;
+    }
+    const worst = levels[levels.length - 1];
+    let basePx = Number(worst?.[0]);
+    if (!Number.isFinite(basePx) || basePx <= 0) basePx = _bestPxForMarket(side);
+    if (Number.isFinite(basePx) && basePx > 0) {
+      const tick = _tickFor(basePx);
+      const mult = Math.max(1, Math.ceil(rem / Math.max(1, visDepth)));
+      const ticks = _slippageTicks() * mult;
+      const sign = (side === 'BUY') ? 1 : -1;
+      // Clamp to +/-5% of the base price. Unclamped, a large `mult` drove a SELL price negative,
+      // where Math.max(tick, ...) floored it at one tick and booked a catastrophic phantom loss.
+      const raw = basePx + sign * tick * ticks;
+      const slipPx = Math.min(basePx * 1.05, Math.max(basePx * 0.95, raw));
+      const got = _recordFill(order, slipPx, rem, ts_ns);
+      filled += got;
+      rem -= got;
+    }
+  }
+
   // if we couldn't fill anything against book, don't change status
   if (filled === 0) return 0;
   return filled;
@@ -3905,11 +4353,23 @@ function maybeFillOrders(){
     if (!o) continue;
     if (o.status !== 'open' && o.status !== 'partial') continue;
     if (o.cancelledAtNs != null) continue;
-    if (String(o.type).toUpperCase() === 'MKT') {
-      _sweepAgainstBook(o, nowNs);
+    if (!_orderActivated(o)) continue; // still in-flight (routing latency)
+    const et = _effectiveType(o);
+    if (et === 'MKT') {
+      const filled = _sweepAgainstBook(o, nowNs);
+      if (filled === 0) {
+        // Book is empty/unavailable: complete a now-live market at best-effort price.
+        const px = _bestPxForMarket(String(o.side).toUpperCase());
+        if (px != null) _recordFill(o, px, _orderRemaining(o), nowNs);
+      }
       continue;
     }
-    if (String(o.type).toUpperCase() === 'LMT') {
+    if (et === 'LMT') {
+      // A PASSIVE limit (one that rested behind the queue rather than arriving marketable) must not
+      // sweep the book as an aggressor when the market later reaches it -- that handed it multiple
+      // price levels, at prices better than its own limit, with no queue position. Passive orders
+      // fill only against prints at or through their limit, in maybeFillFromTrade.
+      if (o.passive) continue;
       const ok = _canFillLimitNow(o);
       if (ok) _sweepAgainstBook(o, nowNs);
     }
@@ -3932,13 +4392,18 @@ function maybeFillFromTrade(tr){
       if (!o) return false;
       if (o.status !== 'open' && o.status !== 'partial') return false;
       if (o.cancelledAtNs != null) return false;
-      if (String(o.type).toUpperCase() !== 'LMT') return false;
+      if (_effectiveType(o) !== 'LMT') return false;
+      if (!_orderActivated(o)) return false; // not yet live (routing latency)
       if (String(o.side).toUpperCase() !== wantSide) return false;
-      if (!Number.isFinite(Number(o.limitPx))) return false;
-      // passive fills only at the order's limit price
-      if (Number(o.limitPx) !== px) return false;
+      const lim = Number(o.limitPx);
+      if (!Number.isFinite(lim)) return false;
+      // A print fills a resting limit if it happened AT or THROUGH the limit price. Requiring exact
+      // float equality left sub-dollar limits (quoted to 4 decimals) resting forever, and ignored
+      // prints that traded straight through the level.
+      const through = (String(o.side).toUpperCase() === 'BUY') ? (px <= lim) : (px >= lim);
+      if (!through && !_samePx(lim, px)) return false;
       // do not double-fill marketable LMTs here; those are handled against book
-      return _canFillLimitNow(o) == null;
+      return o.passive || _canFillLimitNow(o) == null;
     })
     .sort((a,b)=> Number(a.ts_intent_ns ?? 0) - Number(b.ts_intent_ns ?? 0));
 
@@ -3956,11 +4421,17 @@ function maybeFillFromTrade(tr){
     o.queueAhead = qAhead - consume;
     vol -= consume;
     if (vol <= 0) { orders.set(o.id, o); continue; }
-    const fillable = Math.max(0, Math.floor(vol * PASSIVE_PARTICIPATION));
-    if (fillable <= 0) { orders.set(o.id, o); continue; }
-    const q = Math.min(rem, fillable);
-    _recordFill(o, px, q, ts);
-    vol -= q;
+    // Once the queue ahead of us is consumed, the remainder of the print is ours up to our size.
+    // Scaling it down again meant a print exactly equal to (queueAhead + our size) only filled us
+    // partially, which cannot happen to an order at the front of the queue.
+    const q = Math.min(rem, vol);
+    if (q <= 0) { orders.set(o.id, o); continue; }
+    // A passive order never receives a better price than its own limit, even when the print traded
+    // through the level -- the queue in front of it would have absorbed the improvement.
+    const lim = Number(o.limitPx);
+    const fillPx = Number.isFinite(lim) ? lim : px;
+    const got = _recordFill(o, fillPx, q, ts);
+    vol -= got;
   }
 }
 
@@ -3989,14 +4460,18 @@ function placeOrder({symbol, side, type, qty, limitPx, stopPx, route, tif, displ
   }
 
   const id = `O${++_orderSeq}`;
+  // Stop/stop-limit orders begin their latency clock when triggered, not at intent.
+  const eligibleAtNs = (t === 'STOP' || t === 'STOPLMT') ? null : _eligibleAtNs(ts_ns);
   const order = {
     id,
     ts_intent_ns: ts_ns,
+    eligibleAtNs,
     symbol: sym,
     side: s,
     type: t,
     qty: q,
     stopPx: (t === 'STOP' || t === 'STOPLMT') ? stp : null,
+    triggered: false,
     triggeredAtNs: null,
     limitPx: (t === 'LMT' || t === 'STOPLMT') ? lim : null,
     route,
@@ -4016,6 +4491,14 @@ function placeOrder({symbol, side, type, qty, limitPx, stopPx, route, tif, displ
   }
 
   if (t === 'MKT') {
+    // Routing latency: if the order hasn't reached the market yet, rest it; maybeFillOrders
+    // will fill it against the book as it actually is once the playhead reaches eligibility.
+    if (!_orderActivated(order)) {
+      setStatus(`Routing ${s} ${q} ${sym} MKT (~${_latencyMs()}ms)…`);
+      orders.set(id, order);
+      renderOpenOrders();
+      return id;
+    }
     // fill as much as available from book now; remainder stays open and will continue to fill on subsequent book updates
     const filled = _sweepAgainstBook(order, ts_ns);
     if (filled === 0) {
@@ -4032,7 +4515,13 @@ function placeOrder({symbol, side, type, qty, limitPx, stopPx, route, tif, displ
   // LMT: if marketable now, fill against book up to liquidity; remainder rests.
   // If passive (not marketable), estimate queueAhead using current L2 size at that price level (rough).
   const ok = _canFillLimitNow(order);
-  if (ok) {
+  if (ok && !_orderActivated(order)) {
+    // Marketable, but still in-flight due to routing latency: rest it; maybeFillOrders
+    // will sweep it once eligible (the book may have moved away by then).
+    setStatus(`Routing ${s} ${q} ${sym} LMT @ ${Number(lim).toFixed(4)} (~${_latencyMs()}ms)…`);
+    orders.set(id, order);
+    renderOpenOrders();
+  } else if (ok) {
     _sweepAgainstBook(order, ts_ns);
     const rem = _orderRemaining(order);
     setStatus(rem === 0
@@ -4048,6 +4537,7 @@ function placeOrder({symbol, side, type, qty, limitPx, stopPx, route, tif, displ
       if (Number.isFinite(px) && Number.isFinite(sz) && sz > 0 && px === Number(lim)) { qa = sz; break; }
     }
     order.queueAhead = qa;
+    order.passive = true; // rested without being marketable: fills only from prints, behind the queue
     orders.set(id, order);
     renderOpenOrders();
     setStatus(`Accepted ${s} ${q} ${sym} LMT @ ${Number(lim).toFixed(4)} (resting; queue≈${qa})`);
@@ -4080,9 +4570,26 @@ function resetTradingToTime(ts_ns){
     const fs = fillsByOrder.get(o.id) || [];
     const filledQty = fs.reduce((a,x)=>a + Number(x.qty || 0), 0);
     o.filledQty = filledQty;
+
+    // Un-trigger stops whose trigger is now in the future. Without this, a rewound stop kept its
+    // triggered state (and its eligibleAtNs) and filled as a live market order at a time when it
+    // had never fired.
+    const trigAt = Number(o.triggeredAtNs);
+    const isStop = (String(o.type || '').toUpperCase() === 'STOP' || String(o.type || '').toUpperCase() === 'STOPLMT');
+    if (o.triggered && Number.isFinite(trigAt) && trigAt > t) {
+      o.triggered = false;
+      o.triggeredAtNs = null;
+      o.eligibleAtNs = null;
+    }
+    if (isStop && !o.triggered) o.eligibleAtNs = null;
+
     // respect cancels that occurred before/at t
     if (o.cancelledAtNs != null && Number(o.cancelledAtNs) <= t) {
       o.status = 'cancelled';
+    } else if (o.status === 'rejected') {
+      // A rejection is terminal. Recomputing status from fill count alone resurrected rejected
+      // orders as 'open', letting them fill and bypass the risk check that rejected them.
+      o.cancelledAtNs = null;
     } else {
       o.cancelledAtNs = null;
       o.status = (filledQty >= Number(o.qty)) ? 'filled' : (filledQty > 0 ? 'partial' : 'open');
@@ -4232,7 +4739,7 @@ function createChartWindow(tf){
     sse: null,
     // lightweight redraw throttle
     _raf: 0,
-    liveBucket: null, // current in-progress TF bucket (higher TF only)
+    liveBucket: null, // current in-progress TF bucket (all timeframes)
     pendingCandles: new Map(), // t -> candle (buffered until complete so we don't leak future OHLC)
     loadingMore: false,
     canLoadMore: true,
@@ -4272,7 +4779,8 @@ function createChartWindow(tf){
       try { if (chart.sse) { chart.sse.close(); chart.sse = null; } } catch {}
       setTf(next);
       await loadChartSnapshot(chart);
-      if (!isPaused && playheadNs != null) startChartStream(chart, playheadNs);
+      // Restart the multiplexed stream so the new timeframe is included in the candle set.
+      restartUnifiedStream();
     });
   });
 
@@ -4347,192 +4855,6 @@ async function loadMoreHistory(chart, bars=400){
   }
 }
 
-function sma(values, period){
-  const out = new Array(values.length).fill(null);
-  // Robust SMA: ignore/poison windows containing non-finite values.
-  const win = [];
-  let sum = 0;
-  let bad = 0;
-  for (let i=0;i<values.length;i++){
-    const v = values[i];
-    const ok = Number.isFinite(v);
-    win.push(v);
-    if (!ok) bad += 1;
-    else sum += v;
-    if (win.length > period){
-      const old = win.shift();
-      if (!Number.isFinite(old)) bad -= 1;
-      else sum -= old;
-    }
-    if (win.length === period && bad === 0) out[i] = sum/period;
-  }
-  return out;
-}
-
-function ema(values, period){
-  const out = new Array(values.length).fill(null);
-  const k = 2/(period+1);
-  let prev = null;
-  for (let i=0;i<values.length;i++){
-    const v = values[i];
-    prev = prev==null ? v : (v*k + prev*(1-k));
-    out[i] = prev;
-  }
-  return out;
-}
-
-function macd(values, fast=12, slow=26, signal=9){
-  const eF = ema(values, fast);
-  const eS = ema(values, slow);
-  const m = values.map((_,i)=> (eF[i]-eS[i]));
-  const sig = ema(m, signal);
-  const hist = m.map((v,i)=> v - sig[i]);
-  return {m, sig, hist};
-}
-
-function quantile(values, q){
-  const arr = (values || []).filter(v=>Number.isFinite(v)).slice().sort((a,b)=>a-b);
-  if (!arr.length) return 0;
-  const idx = Math.min(arr.length-1, Math.max(0, Math.floor(q * (arr.length-1))));
-  return arr[idx];
-}
-
-function log1p(x){
-  const v = Number(x);
-  if (!Number.isFinite(v) || v <= -1) return NaN;
-  return Math.log(1 + v);
-}
-
-function ffillFinite(values){
-  // Forward-fill non-finite values; if there is no previous value yet, use the first future finite value, else 0.
-  const out = new Array(values.length);
-  let first = null;
-  for (let i=0;i<values.length;i++){
-    const v = values[i];
-    if (Number.isFinite(v)) { first = v; break; }
-  }
-  let last = (first != null) ? first : 0;
-  for (let i=0;i<values.length;i++){
-    const v = values[i];
-    if (Number.isFinite(v)) last = v;
-    out[i] = last;
-  }
-  return out;
-}
-
-function xLabelEveryNs(tf){
-  // User-requested label cadence by TF
-  if (tf === '10s') return 30e9;   // every 30s
-  if (tf === '1s') return 10e9;    // every 10s
-  if (tf === '1m') return 300e9;   // every 5m
-  if (tf === '5m') return 900e9;   // every 15m
-  return 60e9;
-}
-
-function xLabelText(tf, tNs){
-  const et = nsToEt(tNs);
-  return (tf === '1m' || tf === '5m') ? et.slice(11,16) : et.slice(11,19);
-}
-
-function _chartLayout(chart){
-  if (!chart || !chart.canvas || !chart.candles || chart.candles.length === 0) return null;
-  const rect = chart.canvas.getBoundingClientRect();
-  const w = rect.width;
-  const h = rect.height;
-  const {i0,i1} = visibleWindow(chart);
-  const sliceN = Math.max(0, i1 - i0 + 1);
-  if (sliceN <= 0) return null;
-  const macdOn = !!chart.indMacd?.checked;
-  const macdH = macdOn ? 110 : 0;
-  const volH = 110;
-  const priceH = h - volH - macdH;
-  const candleW = Math.max(3, Math.floor((w - 60) / sliceN));
-  const x0 = 50;
-  return {w,h,i0,i1,sliceN,macdOn,macdH,volH,priceH,candleW,x0};
-}
-
-function _hitTestCandle(chart, clientX, clientY){
-  const lay = _chartLayout(chart);
-  if (!lay) return null;
-  const rect = chart.canvas.getBoundingClientRect();
-  const x = clientX - rect.left;
-  const y = clientY - rect.top;
-  // only consider hits inside the canvas plot area (ignore left price axis)
-  if (x < lay.x0 || x > (lay.x0 + lay.sliceN * lay.candleW)) return null;
-  if (y < 0 || y > lay.h) return null;
-  const i = Math.floor((x - lay.x0) / Math.max(1, lay.candleW));
-  const idx = Math.min(lay.i1, Math.max(lay.i0, lay.i0 + i));
-  return Number.isFinite(idx) ? idx : null;
-}
-
-function _updateOhlcHud(chart){
-  if (!chart?.ohlcEl) return;
-  const idx = chart.hoverIdx;
-  if (idx == null) { chart.ohlcEl.textContent = ''; return; }
-  const c = chart.candles[idx];
-  if (!c) { chart.ohlcEl.textContent = ''; return; }
-  const ts = nsToEt(c.t);
-  const o = fmtPx(c.o), h = fmtPx(c.h), l = fmtPx(c.l), cl = fmtPx(c.c);
-  const v = Number(c.v ?? 0);
-  chart.ohlcEl.textContent = `${ts}  O ${o}  H ${h}  L ${l}  C ${cl}  V ${Number.isFinite(v) ? Math.trunc(v) : ''}`;
-}
-
-function vwap(candles, period=0){
-  const out = new Array(candles.length).fill(null);
-  // cumulative VWAP (period=0) or rolling N bars (period>0)
-  let pv=0, vv=0;
-  const q = []; // {pv, v}
-  for (let i=0;i<candles.length;i++){
-    const c = candles[i];
-    const v = Number(c.v || 0);
-    const tp = (c.h + c.l + c.c)/3;
-    const pv_i = tp * v;
-    if (period > 0) {
-      q.push({pv: pv_i, v});
-      pv += pv_i; vv += v;
-      while (q.length > period) {
-        const x = q.shift();
-        pv -= x.pv; vv -= x.v;
-      }
-      out[i] = vv > 0 ? pv/vv : null;
-    } else {
-      pv += pv_i; vv += v;
-      out[i] = vv > 0 ? pv/vv : null;
-    }
-  }
-  return out;
-}
-
-function computeIndicatorSeries(chart){
-  // Compute indicator series on the full loaded history (chart.candles),
-  // then we render only the visible segment. This makes indicators "look into the past"
-  // even when those past candles aren't currently displayed.
-  const n = chart?.candles?.length || 0;
-  if (n === 0) return null;
-  const last = chart.candles[n-1] || {};
-  const key = [
-    n,
-    chart.smaPeriod, chart.vwapPeriod,
-    chart.macdFast, chart.macdSlow, chart.macdSignal,
-    last.t, last.c, last.v, last.h, last.l,
-    // include toggles so turning indicators on recomputes immediately
-    !!chart.indSma?.checked, !!chart.indVwap?.checked, !!chart.indMacd?.checked,
-  ].join('|');
-  if (chart._indKey === key && chart._indData) return chart._indData;
-
-  const closesRaw = chart.candles.map(c=>Number(c.c));
-  const closes = ffillFinite(closesRaw);
-
-  const out = { closes, sma: null, vwap: null, macd: null };
-  if (chart.indSma?.checked) out.sma = sma(closes, chart.smaPeriod || 20);
-  if (chart.indVwap?.checked) out.vwap = vwap(chart.candles, chart.vwapPeriod || 0);
-  if (chart.indMacd?.checked) out.macd = macd(closes, chart.macdFast || 12, chart.macdSlow || 26, chart.macdSignal || 9);
-
-  chart._indKey = key;
-  chart._indData = out;
-  return out;
-}
-
 function drawChart(chart){
   // Lightweight Charts renderer: keep the name so the existing replay wiring stays simple.
   if (!chart?.tv || !chart?.candleSeries) return;
@@ -4548,10 +4870,10 @@ function drawChart(chart){
 
 function upsertCandle(chart, c){
   if (!chart || !c || !Number.isFinite(c.t)) return;
-  // For higher TF charts, DO NOT leak future OHLC:
+  // DO NOT leak future OHLC (applies to EVERY timeframe, 1s included):
   // - buffer candles until they are fully complete relative to playheadNs
   // - never overwrite the current live bucket candle (built from tape trades)
-  if (chart.tf !== '1s'){
+  {
     const tfn = tfNs(chart.tf);
     if (chart.liveBucket != null && c.t === chart.liveBucket) return;
     if (playheadNs != null && (Number(c.t) + tfn) > Number(playheadNs)) {
@@ -4566,13 +4888,19 @@ function upsertCandle(chart, c){
   if (newLastT == null || Number(c.t) !== newLastT || (prevLastT != null && newLastT < prevLastT)) {
     chart._tvNeedsSetData = true;
   }
-  drawChart(chart);
+  // Coalesce draws to once per animation frame: during candle bursts (especially with gap-filled
+  // 1s bars + multiplexed stream) this avoids a full chart redraw on every single message.
+  _scheduleRedraw(chart);
 }
 
 // ---------------- Replay wiring ----------------
+// Monotonic token: a slow earlier response must never overwrite state written by a newer load.
+let _snapshotLoadToken = 0;
+
 async function loadSnapshot(){
   setErr('');
   setStatus('Loading snapshot…');
+  const myToken = ++_snapshotLoadToken;
   const symbol = $('symbol').value.trim();
   const day = $('day').value.trim();
   const ts = $('ts').value.trim();
@@ -4581,6 +4909,7 @@ async function loadSnapshot(){
   // Use 1s as the authoritative playhead bucket; each chart has its own TF selector.
   const resp = await fetch(`/api/snapshot?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&ts=${encodeURIComponent(ts)}&tf=1s`);
   const data = await resp.json();
+  if (myToken !== _snapshotLoadToken) return null; // superseded by a newer load
   if (!resp.ok){
     const detail = data?.detail || 'Failed to load snapshot';
     setErr(detail);
@@ -4642,6 +4971,9 @@ async function loadSnapshot(){
   resetTapeMonotonic(playheadNs);
   // If user "rewound" by loading an earlier snapshot, prune trading state to match.
   try { resetTradingToTime(playheadNs); } catch {}
+  // Revealed headlines must be pruned too. They were only ever appended, so after a rewind the
+  // 3pm halt headline stayed on screen while the tape replayed the morning.
+  try { resetNewsToTime(playheadNs); } catch {}
   // Ensure trading UI reflects the reset state (renderL2 no longer triggers these).
   try { renderPositions(); } catch {}
   try { renderOpenOrders(); } catch {}
@@ -4659,35 +4991,67 @@ async function loadSnapshot(){
   if (data.warning) setErr(String(data.warning));
   setStatus(`Ready (snapshot @ ${nsToEt(data.ts_effective)} ET)`);
   isPaused = true;
+  // Warm the server-side cache (book/tape + all timeframes) in the background so the first Play
+  // and any timeframe switch don't block on a multi-second parquet read. Fire-and-forget.
+  try { warmCache(); } catch {}
   return data;
 }
 
+function warmCache(){
+  const symbol = $('symbol').value.trim();
+  const day = $('day').value.trim();
+  if (!symbol || !day) return;
+  const tfs = encodeURIComponent('1s,10s,1m,5m');
+  // Don't await: this only populates the cache; failures are non-fatal.
+  fetch(`/api/warm?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&tfs=${tfs}`)
+    .catch(()=>{});
+}
+
 function stopStream(){
+  if (sseUnified){ try { sseUnified.close(); } catch {} sseUnified = null; }
   if (sseBookTape){ sseBookTape.close(); sseBookTape = null; }
   for (const ch of charts.values()){
     if (ch.sse){ ch.sse.close(); ch.sse = null; }
   }
+  // Drop any SSE events that arrived but weren't flushed yet. Otherwise leftover book/trade
+  // events from the stream we just closed get applied AFTER a pause/resume or a new snapshot
+  // load (which resets the tape + monotonic guard), causing the book/tape/chart to desync.
+  if (_replayFlushRaf != null){ try { cancelAnimationFrame(_replayFlushRaf); } catch {} _replayFlushRaf = null; }
+  if (_replayFlushTimer != null){ try { clearTimeout(_replayFlushTimer); } catch {} _replayFlushTimer = null; }
+  _pendingEvents = [];
+  _pendingMaxTs = null;
+  _droppedEvents = 0;
 }
 
-function startBookTapeStream(tsNs){
+// Single multiplexed replay stream: one EventSource carries book + trades + candles for every
+// chart timeframe currently in use. Replaces the old fan-out of one stream per chart plus a
+// separate book/tape stream (which made the server iterate the same day N times in parallel).
+function _distinctChartTfs(){
+  const set = new Set();
+  for (const ch of charts.values()){
+    if (ch && ch.tf) set.add(ch.tf);
+  }
+  if (set.size === 0) set.add('1s');
+  return Array.from(set);
+}
+
+function startUnifiedStream(tsNs){
   setErr('');
-  // Defensive: ensure we never leave a zombie book/tape stream running.
-  if (sseBookTape){ try { sseBookTape.close(); } catch {} sseBookTape = null; }
+  // Tear down any existing streams (including legacy per-chart ones) to avoid duplicate processing.
+  stopStream();
   const symbol = $('symbol').value.trim();
   const day = $('day').value.trim();
   const speed = $('speed').value;
+  const tfs = _distinctChartTfs().join(',');
   setStatus(`Playing @ ${speed}x…`);
-  sseBookTape = new EventSource(`/api/stream?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&ts_ns=${encodeURIComponent(tsNs)}&speed=${encodeURIComponent(speed)}&tf=1s&what=booktrades`);
-  sseBookTape.onmessage = (ev)=>{
+  sseUnified = new EventSource(`/api/stream?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&ts_ns=${encodeURIComponent(tsNs)}&speed=${encodeURIComponent(speed)}&what=all&tfs=${encodeURIComponent(tfs)}`);
+  sseUnified.onmessage = (ev)=>{
     const msg = JSON.parse(ev.data);
     const handleOne = (m)=>{
       if (!m || !m.type) return;
       if (m.type === 'book'){
-        _pendingBook = m;
-        _pendingMaxTs = (_pendingMaxTs == null) ? m.ts_event : Math.max(Number(_pendingMaxTs), Number(m.ts_event));
-        _scheduleReplayFlush();
+        _enqueueReplayEvent('b', m);
       } else if (m.type === 'trade'){
-        // Update quote-like stats (best-effort)
         try {
           const px = Number(m.price);
           if (Number.isFinite(px)) {
@@ -4696,9 +5060,21 @@ function startBookTapeStream(tsNs){
             sessionStats.lo = (sessionStats.lo == null) ? px : Math.min(sessionStats.lo, px);
           }
         } catch {}
-        _pendingTrades.push(m);
-        _pendingMaxTs = (_pendingMaxTs == null) ? m.ts_event : Math.max(Number(_pendingMaxTs), Number(m.ts_event));
-        _scheduleReplayFlush();
+        _enqueueReplayEvent('t', m);
+      } else if (m.type === 'candle'){
+        // The server stamps ts_event with the bar's CLOSE, so a candle arriving here means the
+        // replay clock has reached that moment. Advance the playhead before routing the bar,
+        // otherwise upsertCandle sees a stale clock and needlessly defers it to pendingCandles.
+        const closeTs = Number(m.ts_event);
+        if (Number.isFinite(closeTs)) {
+          _pendingMaxTs = (_pendingMaxTs == null) ? closeTs : Math.max(Number(_pendingMaxTs), closeTs);
+          updatePlayhead(closeTs);
+        }
+        // Route to every chart matching this timeframe (charts may share a TF).
+        const mtf = m.tf;
+        for (const ch of charts.values()){
+          if (ch.tf === mtf) upsertCandle(ch, m);
+        }
       } else if (m.type === 'eos'){
         setStatus('Paused (end of data)');
         stopStream();
@@ -4711,8 +5087,7 @@ function startBookTapeStream(tsNs){
       handleOne(msg);
     }
   };
-  sseBookTape.onerror = async ()=>{
-    // If the stream ends or errors, EventSource fires onerror.
+  sseUnified.onerror = ()=>{
     setStatus('');
     setErr('Stream error (check server logs).');
     stopStream();
@@ -4720,30 +5095,13 @@ function startBookTapeStream(tsNs){
   };
 }
 
-function startChartStream(chart, tsNs){
-  if (chart.sse){ chart.sse.close(); chart.sse = null; }
-  const symbol = $('symbol').value.trim();
-  const day = $('day').value.trim();
-  const speed = $('speed').value;
-  chart.sse = new EventSource(`/api/stream?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&ts_ns=${encodeURIComponent(tsNs)}&speed=${encodeURIComponent(speed)}&tf=${encodeURIComponent(chart.tf)}&what=candles`);
-  chart.sse.onmessage = (ev)=>{
-    const msg = JSON.parse(ev.data);
-    const handleOne = (m)=>{
-      if (!m || !m.type) return;
-      if (m.type === 'candle') upsertCandle(chart, m);
-      if (m.type === 'eos') { chart.sse?.close(); chart.sse=null; }
-    };
-    if (msg.type === 'batch' && Array.isArray(msg.items)){
-      for (const it of msg.items) handleOne(it);
-    } else {
-      handleOne(msg);
-    }
-  };
-  chart.sse.onerror = ()=>{
-    // leave global stream alone; show error once
-    setErr('Stream error (check server logs).');
-    chart.sse?.close(); chart.sse=null;
-  };
+// Restart the unified stream from the current playhead (used when a chart's TF changes mid-play
+// so the new timeframe gets included in the multiplexed candle set).
+function restartUnifiedStream(){
+  if (isPaused) return;
+  const tsNs = (playheadNs != null) ? playheadNs : loadedStartNs;
+  if (tsNs == null) return;
+  startUnifiedStream(tsNs);
 }
 
 async function loadChartSnapshot(chart){
@@ -4783,9 +5141,9 @@ async function loadChartSnapshot(chart){
   for (const c of candles) _upsertCandleRaw(chart, c);
   console.debug(`[tv] snapshot ${chart.id} tf=${chart.tf} loaded=${chart.candles.length} end=${tsNs}`);
 
-  // For higher TF charts, replace the current in-progress bucket candle (which can contain "future" OHLC)
-  // with a live candle that is updated from tape trades in real time.
-  if (chart.tf !== '1s' && playheadNs != null) {
+  // Replace the current in-progress bucket candle (which can contain "future" OHLC) with a live
+  // candle updated from tape trades in real time. Applies to every timeframe, 1s included.
+  if (playheadNs != null) {
     const tfn = tfNs(chart.tf);
     const liveBucket = Math.floor(Number(playheadNs) / tfn) * tfn;
     chart.liveBucket = liveBucket;
@@ -4820,6 +5178,7 @@ async function doLoad(shouldBroadcast=true){
   stopStream();
   const snap = await loadSnapshot();
   if (!snap) return;
+  loadNews(); // fire-and-forget; news is optional and must not block replay
   if (shouldBroadcast) {
     _broadcast({cmd:'load', symbol:$('symbol').value.trim(), day:$('day').value.trim(), ts:$('ts').value.trim(), speed:$('speed').value, playheadNs});
   }
@@ -4827,13 +5186,15 @@ async function doLoad(shouldBroadcast=true){
 
 async function doPlay(shouldBroadcast=true){
   // Prevent duplicate/overlapping streams (which breaks pause and causes timestamp flicker).
-  // If user hits Play while already playing, we stop the old streams first.
-  if (!isPaused) stopStream();
+  // If the user hits Play while already playing, stop the old stream and continue from the current
+  // playhead. Note the `isPaused = true`: without it this fell through to loadSnapshot(), which
+  // rewound to the time in the Time box and called resetTradingToTime -- silently destroying every
+  // order and fill of the session on a stray second click.
+  if (!isPaused) { stopStream(); isPaused = true; }
   // If paused and we have a playhead, resume from there without reloading.
   if (isPaused && playheadNs != null) {
     isPaused = false;
-    startBookTapeStream(playheadNs);
-    for (const ch of charts.values()) startChartStream(ch, playheadNs);
+    startUnifiedStream(playheadNs);
     $('pause').textContent = 'Pause';
     if (shouldBroadcast) {
       _broadcast({cmd:'play', symbol:$('symbol').value.trim(), day:$('day').value.trim(), ts:$('ts').value.trim(), speed:$('speed').value, playheadNs});
@@ -4844,8 +5205,7 @@ async function doPlay(shouldBroadcast=true){
   if (!snap) return;
   isPaused = false;
   const start = playheadNs ?? loadedStartNs;
-  startBookTapeStream(start);
-  for (const ch of charts.values()) startChartStream(ch, start);
+  startUnifiedStream(start);
   $('pause').textContent = 'Pause';
   if (shouldBroadcast) {
     _broadcast({cmd:'play', symbol:$('symbol').value.trim(), day:$('day').value.trim(), ts:$('ts').value.trim(), speed:$('speed').value, playheadNs:start});
@@ -4871,6 +5231,13 @@ $('play').addEventListener('click', ()=>doPlay(true));
 $('pause').addEventListener('click', ()=>{
   if (isPaused) doPlay(true);
   else doPause(true);
+});
+
+// Changing speed mid-session had no effect: speed was only read when a stream started, so the
+// replay kept running at the old rate while the selector showed the new one.
+$('speed').addEventListener('change', ()=>{
+  if (!isPaused) restartUnifiedStream();
+  _broadcast({cmd:'speed', speed:$('speed').value, playheadNs});
 });
 
 // Build initial windows
@@ -4998,6 +5365,24 @@ makeWindow({
 });
 initSettingsWindow();
 
+makeWindow({
+  id: 'news',
+  title: 'Breaking News',
+  x: 1408, y: 12, w: 420, h: 520,
+  bodyHtml: `
+    <div class="newsWrap">
+      <div class="newsTop">
+        <div class="newsTitle">Catalysts (replayed at wire time)</div>
+        <div class="newsCount" id="newsCount"></div>
+      </div>
+      <div class="newsList" id="newsList">
+        <div class="newsEmpty">Load a symbol to see breaking news as the replay reaches each headline.</div>
+      </div>
+    </div>
+  `
+});
+initNewsWindow();
+
 // Primary chart TF selector in topbar now drives "add chart"
 const addBtn = document.createElement('button');
 addBtn.textContent = 'Add Chart';
@@ -5011,16 +5396,6 @@ addBtn.addEventListener('click', ()=>{
 });
 
 // Window picker (spawn copies via popout; charts can be spawned in-workspace)
-function openPopout(id){
-  const url = new URL(location.href);
-  url.searchParams.set('popout', id);
-  url.searchParams.set('symbol', $('symbol')?.value ?? 'MNTS');
-  url.searchParams.set('day', $('day')?.value ?? '2026-01-05');
-  url.searchParams.set('ts', $('ts')?.value ?? '2026-01-05 09:30:00');
-  url.searchParams.set('speed', $('speed')?.value ?? '1');
-  window.open(url.toString(), '_blank', 'noopener,noreferrer,width=900,height=700');
-}
-
 function spawnWindowInPage(id){
   const w = document.getElementById(id);
   if (!w) return;
@@ -5079,6 +5454,7 @@ winPanel.innerHTML = `
     <button class="wbtn" data-win="positions">Positions</button>
     <button class="wbtn" data-win="history">History</button>
     <button class="wbtn" data-win="orders">Open Orders</button>
+    <button class="wbtn" data-win="news">News</button>
     <button class="wbtn" data-win="settings">Settings</button>
   </div>
   <div style="height:12px;"></div>
@@ -5173,6 +5549,8 @@ if (POPOUT){
 
 // init snapshot
 loadSnapshot();
+// init news (optional dataset; reveals as the playhead advances)
+loadNews();
 </script>
 </body>
 </html>
@@ -5204,10 +5582,16 @@ def _price_to_float(x: Any) -> Optional[float]:
         return None
     try:
         # Databento can emit float prices (double) or legacy fixed-int prices.
-        if isinstance(x, int):
+        # np.integer must be matched explicitly: it is NOT a subclass of int, so a numpy-backed
+        # fixed-int ladder would skip the 1e9 rescale and report prices a billion times too high.
+        if isinstance(x, (int, np.integer)) and not isinstance(x, bool):
             return float(x) / FIXED_PRICE_SCALE
-        return float(x)
-    except Exception:
+        v = float(x)
+        # A NaN padding slot in a numpy ladder means "no level", not a price.
+        return None if v != v else v
+    except (TypeError, ValueError, OverflowError):
+        # Deliberately narrow: a blanket `except Exception` here hid a NameError for years, turning
+        # a broken import into "every price is None" rather than a crash.
         return None
 
 
@@ -5223,7 +5607,13 @@ def _ts_to_ns(x: Any) -> int:
     if isinstance(x, int):
         return int(x)
     if hasattr(x, "timestamp"):
-        return int(x.timestamp() * 1e9)
+        # NOT int(x.timestamp() * 1e9): timestamp() is a float64 and current epoch nanoseconds
+        # (~1.8e18) exceed the 2^53 exact-integer range, so that loses up to ~256ns per value and is
+        # not even monotonic in its error. Compose from integer parts instead.
+        if getattr(x, "tzinfo", None) is None:
+            # Parquet timestamps are UTC; a naive value must not be read as server-local time.
+            x = x.replace(tzinfo=timezone.utc)
+        return int(x.timestamp() // 1) * 1_000_000_000 + int(getattr(x, "microsecond", 0)) * 1_000
     return int(x)
 
 
@@ -5299,12 +5689,157 @@ class LoadedDay:
         return lo, hi
 
 
-_CACHE: Dict[Tuple[str, str, str, str], LoadedDay] = {}
+# Full LoadedDay objects, keyed by (symbol, day, data_dir, tf). NOTE: the heavy list payloads
+# inside each LoadedDay are SHARED references from the caches below, so holding one LoadedDay
+# per timeframe does NOT duplicate the (large) MBP-10 book and trades in memory.
+_CACHE: "OrderedDict[Tuple[str, str, str, str], LoadedDay]" = OrderedDict()
+
+# Book + tape, loaded once per (symbol, day, data_dir) and reused across all timeframes.
+_BOOKTAPE_CACHE: "OrderedDict[Tuple[str, str, str], Dict[str, Any]]" = OrderedDict()
+
+# OHLCV series, loaded/gap-filled once per (symbol, day, data_dir, tf).
+_OHLCV_CACHE: "OrderedDict[Tuple[str, str, str, str], Dict[str, Any]]" = OrderedDict()
+
+# Breaking-news items, loaded once per (symbol, day, data_dir). Optional dataset:
+# produced by Data/download_news.py as news.<DAY>.parquet. Missing file => empty list.
+_NEWS_CACHE: "OrderedDict[Tuple[str, str, str], List[Dict[str, Any]]]" = OrderedDict()
+
+_TF_NS = {
+    "1s": int(1e9),
+    "10s": int(10e9),
+    "1m": int(60e9),
+    "5m": int(300e9),
+}
+
+# --- Cache bounds and load serialization -------------------------------------------------------
+#
+# The caches above were unbounded dicts, and nothing was ever evicted: every symbol-day the user
+# browsed stayed resident for the life of the process, so a session of comparing candidates walked
+# the server into the OOM killer. They are now bounded LRUs.
+#
+# Separately, a cold (symbol, day) took multiple seconds to read. Nothing serialized that work, so
+# the snapshot request, the /api/warm call and each chart's request all missed the cache and all
+# started the SAME multi-gigabyte parquet read concurrently. _load_once serializes per key: the
+# first caller loads, the rest wait and get the cached result.
+_BOOKTAPE_CACHE_MAX = 3   # each entry is the heaviest object in the process
+_OHLCV_CACHE_MAX = 24     # ~4 timeframes x 6 symbol-days
+_DAY_CACHE_MAX = 32
+_NEWS_CACHE_MAX = 64
+
+_CACHE_LOCK = threading.Lock()
+_LOAD_LOCKS: Dict[Tuple[Any, ...], threading.Lock] = {}
+_LOAD_LOCKS_GUARD = threading.Lock()
 
 
-def _read_parquet_cols(path: Path, columns: List[str]) -> Dict[str, List[Any]]:
-    pf = pq.ParquetFile(path)
-    tab = pf.read(columns=columns)
+def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
+    with _CACHE_LOCK:
+        if key not in cache:
+            return None
+        cache.move_to_end(key)
+        return cache[key]
+
+
+def _cache_put(cache: "OrderedDict[Any, Any]", key: Any, value: Any, max_items: int) -> Any:
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_items:
+            cache.popitem(last=False)
+        return value
+
+
+def _load_once(cache: "OrderedDict[Any, Any]", key: Any, max_items: int, loader):
+    """Return cache[key], computing it at most once even under concurrent callers."""
+    hit = _cache_get(cache, key)
+    if hit is not None:
+        return hit
+    with _LOAD_LOCKS_GUARD:
+        lock = _LOAD_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        # Re-check: another caller may have populated it while we waited.
+        hit = _cache_get(cache, key)
+        if hit is not None:
+            return hit
+        value = loader()
+        _cache_put(cache, key, value, max_items)
+    with _LOAD_LOCKS_GUARD:
+        _LOAD_LOCKS.pop(key, None)
+    return value
+
+
+def _gapfill_ohlcv(
+    ts: List[int],
+    o: List[Any],
+    h: List[Any],
+    l: List[Any],
+    c: List[Any],
+    v: List[int],
+    tf_ns: int,
+) -> Tuple[List[int], List[Any], List[Any], List[Any], List[Any], List[int]]:
+    """
+    Forward-fill interior gaps in a sparse OHLCV series.
+
+    Databento ohlcv-1s (and bars derived from it) only contain buckets that had activity, so a
+    quiet stretch shows up as a hole in time. We synthesize flat bars for the missing buckets
+    (open=high=low=close=previous close, volume=0) so the chart keeps advancing one bucket at a
+    time instead of stalling until the next real print. Only gaps strictly between the first and
+    last real bar are filled (we never invent data before the first or after the last print).
+    """
+    n = len(ts)
+    if n <= 1 or tf_ns <= 0:
+        return ts, o, h, l, c, v
+    out_ts: List[int] = []
+    out_o: List[Any] = []
+    out_h: List[Any] = []
+    out_l: List[Any] = []
+    out_c: List[Any] = []
+    out_v: List[int] = []
+    for i in range(n):
+        if i > 0:
+            prev_t = int(ts[i - 1])
+            cur_t = int(ts[i])
+            gap = cur_t - prev_t
+            if gap > tf_ns:
+                # Number of missing buckets between prev and current.
+                missing = (gap // tf_ns) - 1
+                # Safety cap: avoid pathological fills if timestamps are malformed.
+                if missing > 0:
+                    flat = out_c[-1]
+                    t = prev_t + tf_ns
+                    for _ in range(int(missing)):
+                        out_ts.append(int(t))
+                        out_o.append(flat)
+                        out_h.append(flat)
+                        out_l.append(flat)
+                        out_c.append(flat)
+                        out_v.append(0)
+                        t += tf_ns
+        out_ts.append(int(ts[i]))
+        out_o.append(o[i])
+        out_h.append(h[i])
+        out_l.append(l[i])
+        out_c.append(c[i])
+        out_v.append(int(v[i]))
+    return out_ts, out_o, out_h, out_l, out_c, out_v
+
+
+def _read_parquet_cols(
+    path: Path,
+    columns: List[str],
+    filters: Optional[List[Tuple[str, str, Any]]] = None,
+) -> Dict[str, List[Any]]:
+    try:
+        # Use predicate pushdown when available (symbol filter), to avoid scanning full datasets.
+        tab = pq.read_table(path, columns=columns, filters=filters)
+    except TypeError:
+        # Older pyarrow cannot push the predicate down. Apply it here instead of silently dropping
+        # it: a day file holds every symbol interleaved, so an unfiltered read would return a
+        # plausible-looking but completely wrong mixture of tickers.
+        tab = pq.read_table(path, columns=columns)
+        for col_name, op, value in filters or []:
+            if op != "=":
+                raise ValueError(f"unsupported filter operator without pushdown: {op!r}")
+            tab = tab.filter(pc.equal(tab[col_name], pa.scalar(value)))
     # Avoid pyarrow converting timestamp[ns] columns into python datetime (microsecond-only)
     # which can throw without pandas installed. We keep timestamps as raw int64 ns.
     out: Dict[str, List[Any]] = {}
@@ -5312,7 +5847,10 @@ def _read_parquet_cols(path: Path, columns: List[str]) -> Dict[str, List[Any]]:
         col = tab[name]  # ChunkedArray
         try:
             if pa.types.is_timestamp(col.type):
-                col = col.cast(pa.int64())
+                # Normalize the UNIT first. Casting timestamp[us] straight to int64 yields
+                # microseconds, which downstream code reads as nanoseconds -- a silent 1000x error
+                # that would place the whole session in January 1970.
+                col = col.cast(pa.timestamp("ns")).cast(pa.int64())
         except Exception:
             # Best-effort: if inspection/cast fails, fall back to raw values.
             pass
@@ -5320,49 +5858,143 @@ def _read_parquet_cols(path: Path, columns: List[str]) -> Dict[str, List[Any]]:
     return out
 
 
-def _load_day(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> LoadedDay:
-    tf = tf.strip()
-    if tf not in ("1s", "10s", "1m", "5m"):
-        raise ValueError("tf must be one of: 1s, 10s, 1m, 5m")
-    key = (symbol, day, str(data_dir), tf)
-    if key in _CACHE:
-        return _CACHE[key]
+def _read_parquet_matrix(
+    path: Path,
+    columns: List[str],
+    filters: Optional[List[Tuple[str, str, Any]]] = None,
+) -> "np.ndarray":
+    """
+    Read several numeric columns as a single 2-D numpy array (rows x len(columns)).
 
-    # databento_out naming (multiple symbols inside parquet)
+    Used for the MBP-10 price/size ladders. Converting those 40 values per row into Python lists of
+    boxed scalars cost ~1.7 GB for one 424k-row symbol-day (and 5-6 GB for a busy one); as a numpy
+    matrix the same data is ~160 bytes/row. Indexing stays `arr[i][j]`, so callers are unchanged.
+    """
+    try:
+        tab = pq.read_table(path, columns=columns, filters=filters)
+    except TypeError:
+        tab = pq.read_table(path, columns=columns)
+        for col_name, op, value in filters or []:
+            if op != "=":
+                raise ValueError(f"unsupported filter operator without pushdown: {op!r}")
+            tab = tab.filter(pc.equal(tab[col_name], pa.scalar(value)))
+    if tab.num_rows == 0:
+        return np.empty((0, len(columns)), dtype=np.float64)
+    cols = [tab[name].to_numpy(zero_copy_only=False) for name in columns]
+    return np.stack(cols, axis=1)
+
+
+def _load_booktape(symbol: str, day: str, data_dir: Path) -> Dict[str, Any]:
+    """Load (and cache) the MBP-10 book + trades for a (symbol, day). Shared across timeframes."""
+    key = (symbol, day, str(data_dir))
+    return _load_once(
+        _BOOKTAPE_CACHE, key, _BOOKTAPE_CACHE_MAX, lambda: _load_booktape_uncached(symbol, day, data_dir)
+    )
+
+
+def _load_booktape_uncached(symbol: str, day: str, data_dir: Path) -> Dict[str, Any]:
     mbp_path = data_dir / f"XNAS.ITCH.{day}.mbp-10.parquet"
     trd_path = data_dir / f"EQUS.MINI.{day}.trades.parquet"
-    ohl_path = data_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
-
     if not mbp_path.exists():
         raise FileNotFoundError(f"Missing parquet: {mbp_path}")
     if not trd_path.exists():
         raise FileNotFoundError(f"Missing parquet: {trd_path}")
-    if not ohl_path.exists():
-        raise FileNotFoundError(f"Missing parquet: {ohl_path} (requested tf={tf})")
 
     bid_px_cols = [f"bid_px_{i:02d}" for i in range(10)]
     bid_sz_cols = [f"bid_sz_{i:02d}" for i in range(10)]
     ask_px_cols = [f"ask_px_{i:02d}" for i in range(10)]
     ask_sz_cols = [f"ask_sz_{i:02d}" for i in range(10)]
 
-    mbp_cols = ["ts_event", "symbol"] + bid_px_cols + bid_sz_cols + ask_px_cols + ask_sz_cols
-    mbp = _read_parquet_cols(mbp_path, mbp_cols)
+    sym_filter = [("symbol", "=", symbol)]
+    mbp = _read_parquet_cols(mbp_path, ["ts_event"], filters=sym_filter)
+    mbp_ts = [_ts_to_ns(x) for x in mbp["ts_event"]]
 
-    # Filter symbol (parquet does include symbol)
-    mbp_sym = mbp["symbol"]
-    keep = [i for i, s in enumerate(mbp_sym) if s == symbol]
-    mbp_ts = [_ts_to_ns(mbp["ts_event"][i]) for i in keep]
-    bid_px = [[mbp[c][i] for c in bid_px_cols] for i in keep]
-    bid_sz = [[int(mbp[c][i]) for c in bid_sz_cols] for i in keep]
-    ask_px = [[mbp[c][i] for c in ask_px_cols] for i in keep]
-    ask_sz = [[int(mbp[c][i]) for c in ask_sz_cols] for i in keep]
+    # The 40 ladder columns are read as numpy matrices rather than lists of boxed Python scalars:
+    # same values, roughly an order of magnitude less memory, and `arr[i][j]` still works.
+    bid_px = _read_parquet_matrix(mbp_path, bid_px_cols, filters=sym_filter)
+    bid_sz = _read_parquet_matrix(mbp_path, bid_sz_cols, filters=sym_filter)
+    ask_px = _read_parquet_matrix(mbp_path, ask_px_cols, filters=sym_filter)
+    ask_sz = _read_parquet_matrix(mbp_path, ask_sz_cols, filters=sym_filter)
+    for name, arr in (("bid", bid_px), ("ask", ask_px)):
+        if len(arr) != len(mbp_ts):
+            raise ValueError(
+                f"{name} ladder row count ({len(arr)}) does not match timestamps ({len(mbp_ts)}) in {mbp_path.name}"
+            )
 
     trd_cols = ["ts_event", "symbol", "price", "size"]
-    trd = _read_parquet_cols(trd_path, trd_cols)
-    trd_keep = [i for i, s in enumerate(trd["symbol"]) if s == symbol]
-    trd_ts = [_ts_to_ns(trd["ts_event"][i]) for i in trd_keep]
-    trd_px = [trd["price"][i] for i in trd_keep]
-    trd_sz = [int(trd["size"][i]) for i in trd_keep]
+    trd = _read_parquet_cols(trd_path, trd_cols, filters=[("symbol", "=", symbol)])
+    trd_ts = [_ts_to_ns(x) for x in trd["ts_event"]]
+    trd_px = [x for x in trd["price"]]
+    trd_sz = [int(x) for x in trd["size"]]
+
+    out = {
+        "mbp_ts": mbp_ts,
+        "bid_px": bid_px,
+        "bid_sz": bid_sz,
+        "ask_px": ask_px,
+        "ask_sz": ask_sz,
+        "trd_ts": trd_ts,
+        "trd_px": trd_px,
+        "trd_sz": trd_sz,
+    }
+    return out
+
+
+def _load_news(symbol: str, day: str, data_dir: Path) -> List[Dict[str, Any]]:
+    """
+    Load (and cache) breaking-news items for a (symbol, day).
+
+    Reads the optional `news.<DAY>.parquet` produced by Data/download_news.py. The file is not
+    required for replay; if it is absent (or has no rows for this symbol) we simply return [].
+    Items are returned sorted ascending by ts_ns so the UI can reveal them as the playhead passes.
+    """
+    key = (symbol, day, str(data_dir))
+    return _load_once(
+        _NEWS_CACHE, key, _NEWS_CACHE_MAX, lambda: _load_news_uncached(symbol, day, data_dir)
+    )
+
+
+def _load_news_uncached(symbol: str, day: str, data_dir: Path) -> List[Dict[str, Any]]:
+    news_path = data_dir / f"news.{day}.parquet"
+    if not news_path.exists():
+        return []
+
+    cols = ["ts_event", "symbol", "headline", "body", "source", "url", "id"]
+    try:
+        data = _read_parquet_cols(news_path, cols, filters=[("symbol", "=", symbol)])
+    except Exception:
+        # Be permissive: a malformed/old news file should never break market-data replay.
+        return []
+
+    ts = [_ts_to_ns(x) for x in data.get("ts_event", [])]
+    items: List[Dict[str, Any]] = []
+    for i in range(len(ts)):
+        items.append(
+            {
+                "ts_ns": int(ts[i]),
+                "headline": str((data.get("headline") or [""] * len(ts))[i] or ""),
+                "body": str((data.get("body") or [""] * len(ts))[i] or ""),
+                "source": str((data.get("source") or [""] * len(ts))[i] or ""),
+                "url": str((data.get("url") or [""] * len(ts))[i] or ""),
+                "id": str((data.get("id") or [""] * len(ts))[i] or ""),
+            }
+        )
+    items.sort(key=lambda x: x["ts_ns"])
+    return items
+
+
+def _load_ohlcv(symbol: str, day: str, data_dir: Path, tf: str) -> Dict[str, Any]:
+    """Load (and cache) the OHLCV series for a (symbol, day, tf), applying gap-fill if enabled."""
+    key = (symbol, day, str(data_dir), tf)
+    return _load_once(
+        _OHLCV_CACHE, key, _OHLCV_CACHE_MAX, lambda: _load_ohlcv_uncached(symbol, day, data_dir, tf)
+    )
+
+
+def _load_ohlcv_uncached(symbol: str, day: str, data_dir: Path, tf: str) -> Dict[str, Any]:
+    ohl_path = data_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
+    if not ohl_path.exists():
+        raise FileNotFoundError(f"Missing parquet: {ohl_path} (requested tf={tf})")
 
     # OHLCV timestamp column name differs by dataset/timeframe:
     # - Some files use `ts_event` (common in Databento schemas)
@@ -5371,9 +6003,8 @@ def _load_day(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> L
     ohl_schema_names = ohl_pf.schema.names
     ohl_ts_col = "ts_event" if "ts_event" in ohl_schema_names else "ts"
     ohl_cols = [ohl_ts_col, "symbol", "open", "high", "low", "close", "volume"]
-    ohl = _read_parquet_cols(ohl_path, ohl_cols)
-    ohl_keep = [i for i, s in enumerate(ohl["symbol"]) if s == symbol]
-    if not ohl_keep:
+    ohl = _read_parquet_cols(ohl_path, ohl_cols, filters=[("symbol", "=", symbol)])
+    if not ohl.get(ohl_ts_col):
         try:
             nrows = int(getattr(getattr(ohl_pf, "metadata", None), "num_rows", 0) or 0)
         except Exception:
@@ -5396,12 +6027,45 @@ def _load_day(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> L
             f"OHLCV parquet has {nrows} rows but 0 rows matched symbol={symbol!r}: {ohl_path} (tf={tf}). "
             + (f"Sample symbols: {sample_syms}" if sample_syms else "Could not sample symbols.")
         )
-    ohl_ts = [_ts_to_ns(ohl[ohl_ts_col][i]) for i in ohl_keep]
-    ohl_o = [ohl["open"][i] for i in ohl_keep]
-    ohl_h = [ohl["high"][i] for i in ohl_keep]
-    ohl_l = [ohl["low"][i] for i in ohl_keep]
-    ohl_c = [ohl["close"][i] for i in ohl_keep]
-    ohl_v = [int(ohl["volume"][i]) for i in ohl_keep]
+    ohl_ts = [_ts_to_ns(x) for x in ohl[ohl_ts_col]]
+    ohl_o = [x for x in ohl["open"]]
+    ohl_h = [x for x in ohl["high"]]
+    ohl_l = [x for x in ohl["low"]]
+    ohl_c = [x for x in ohl["close"]]
+    ohl_v = [int(x) for x in ohl["volume"]]
+
+    if GAPFILL_OHLCV:
+        tf_ns = _TF_NS.get(tf, int(1e9))
+        ohl_ts, ohl_o, ohl_h, ohl_l, ohl_c, ohl_v = _gapfill_ohlcv(
+            ohl_ts, ohl_o, ohl_h, ohl_l, ohl_c, ohl_v, tf_ns
+        )
+
+    out = {
+        "ohl_ts": ohl_ts,
+        "ohl_o": ohl_o,
+        "ohl_h": ohl_h,
+        "ohl_l": ohl_l,
+        "ohl_c": ohl_c,
+        "ohl_v": ohl_v,
+    }
+    return out
+
+
+def _load_day(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> LoadedDay:
+    tf = tf.strip()
+    if tf not in ("1s", "10s", "1m", "5m"):
+        raise ValueError("tf must be one of: 1s, 10s, 1m, 5m")
+    # tz_name is part of the key: it is stored on the LoadedDay and drives timestamp formatting, so
+    # keying without it served a cached day built under a different timezone.
+    key = (symbol, day, str(data_dir), f"{tf}|{tz_name}")
+    return _load_once(
+        _CACHE, key, _DAY_CACHE_MAX, lambda: _load_day_uncached(symbol, day, data_dir, tz_name, tf)
+    )
+
+
+def _load_day_uncached(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> LoadedDay:
+    bt = _load_booktape(symbol, day, data_dir)
+    ohl = _load_ohlcv(symbol, day, data_dir, tf)
 
     loaded = LoadedDay(
         symbol=symbol,
@@ -5409,22 +6073,22 @@ def _load_day(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> L
         data_dir=data_dir,
         tz_name=tz_name,
         tf=tf,
-        mbp_ts=mbp_ts,
-        bid_px=bid_px,
-        bid_sz=bid_sz,
-        ask_px=ask_px,
-        ask_sz=ask_sz,
-        trd_ts=trd_ts,
-        trd_px=trd_px,
-        trd_sz=trd_sz,
-        ohl_ts=ohl_ts,
-        ohl_o=ohl_o,
-        ohl_h=ohl_h,
-        ohl_l=ohl_l,
-        ohl_c=ohl_c,
-        ohl_v=ohl_v,
+        # Shared references (no copy): MBP + trades are loaded once per (symbol, day).
+        mbp_ts=bt["mbp_ts"],
+        bid_px=bt["bid_px"],
+        bid_sz=bt["bid_sz"],
+        ask_px=bt["ask_px"],
+        ask_sz=bt["ask_sz"],
+        trd_ts=bt["trd_ts"],
+        trd_px=bt["trd_px"],
+        trd_sz=bt["trd_sz"],
+        ohl_ts=ohl["ohl_ts"],
+        ohl_o=ohl["ohl_o"],
+        ohl_h=ohl["ohl_h"],
+        ohl_l=ohl["ohl_l"],
+        ohl_c=ohl["ohl_c"],
+        ohl_v=ohl["ohl_v"],
     )
-    _CACHE[key] = loaded
     return loaded
 
 
@@ -5450,12 +6114,25 @@ def _bisect_left(a: List[int], x: int) -> int:
     return lo
 
 
-def _book_at_or_before(day: LoadedDay, ts_ns: int) -> Tuple[int, Dict[str, Any]]:
+def _book_at_or_before(day: LoadedDay, ts_ns: int) -> Tuple[Optional[int], Dict[str, Any]]:
+    """
+    Book state as of ts_ns, or an EMPTY book if the feed has not started yet.
+
+    Previously an out-of-range request clamped to index 0 and returned the FIRST snapshot -- which
+    is timestamped after ts_ns -- presenting future book state as the present. That is reachable on
+    the common path, because /api/catalog advertises the earliest OHLCV bar as the session start and
+    the book feed can begin after it.
+    """
     if not day.mbp_ts:
         raise ValueError("No MBP10 data")
     i = _bisect_right(day.mbp_ts, ts_ns) - 1
     if i < 0:
-        i = 0
+        return None, {
+            "type": "book",
+            "ts_event": None,
+            "bids": [[None, 0] for _ in range(10)],
+            "asks": [[None, 0] for _ in range(10)],
+        }
     bids = [[_price_to_float(day.bid_px[i][j]), int(day.bid_sz[i][j])] for j in range(10)]
     asks = [[_price_to_float(day.ask_px[i][j]), int(day.ask_sz[i][j])] for j in range(10)]
     return day.mbp_ts[i], {"type": "book", "ts_event": int(day.mbp_ts[i]), "bids": bids, "asks": asks}
@@ -5480,10 +6157,19 @@ def _trades_before(day: LoadedDay, ts_ns: int, limit: int = 60) -> List[Dict[str
 
 
 def _candles_window(day: LoadedDay, start_ns: int, end_ns: int) -> List[Dict[str, Any]]:
+    """
+    Return bars in [start_ns, end_ns] that have FULLY CLOSED by end_ns.
+
+    An OHLCV row is timestamped at its bucket OPEN but its high/low/close summarize the whole
+    interval [t, t+tf). Including the bar whose open == end_ns would therefore hand the caller up
+    to a full timeframe of future price action (lookahead bias). A bar is only observable once
+    t + tf_ns <= end_ns.
+    """
     if not day.ohl_ts:
         return []
+    tf_ns = _TF_NS.get(day.tf, int(1e9))
     i0 = max(0, _bisect_left(day.ohl_ts, start_ns))
-    j = _bisect_right(day.ohl_ts, end_ns)
+    j = _bisect_right(day.ohl_ts, int(end_ns) - tf_ns)
     out: List[Dict[str, Any]] = []
     for i in range(i0, j):
         out.append(
@@ -5522,6 +6208,93 @@ def _resolve_effective_ts(day: LoadedDay, ts_ns: int) -> Tuple[int, Optional[str
     return eff, None
 
 
+def _json_for_inline_script(value: Any) -> str:
+    """
+    Serialize a value for embedding inside an inline <script> block.
+
+    A plain json.dumps is not safe here. Config files are writable through /api/config/save, so a
+    stored string containing `</script>` would close the block early and let the rest execute as
+    markup -- persistent script injection that survives every reload. Escaping the three sequences
+    that can break out of a script element makes the payload inert while keeping it valid JSON
+    (JavaScript reads \\u003c as '<').
+    """
+    if value is None:
+        return "null"
+    encoded = json.dumps(value)
+    return (
+        encoded.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """
+    Write JSON via a temp file plus os.replace.
+
+    A direct write truncates the target first, so an interrupt (or a serialization error partway
+    through) left a truncated file that no longer parses -- and the UI silently falls back to
+    defaults, losing a hand-built layout with no error shown.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=2, sort_keys=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+# Configs are written by the browser and read back on every page load, so their shape is validated
+# on the way in rather than trusted.
+_CONFIG_MAX_BYTES = 1_000_000
+
+
+def _validate_config_payload(name: str, data: Any) -> Any:
+    if data is None:
+        raise ValueError("data is required")
+    encoded = json.dumps(data)
+    if len(encoded.encode("utf-8")) > _CONFIG_MAX_BYTES:
+        raise ValueError(f"config too large (limit {_CONFIG_MAX_BYTES} bytes)")
+    if name in ("layout", "hotkeys", "commands", "settings") and not isinstance(data, dict):
+        raise ValueError(f"{name} config must be a JSON object")
+    return data
+
+
+def _require_same_origin(request: Request) -> None:
+    """
+    Reject cross-origin writes.
+
+    These endpoints mutate files on disk and are unauthenticated, so any page the user had open
+    could POST to localhost:8000 and overwrite their layout, hotkeys or command scripts. Requiring
+    the Origin/Referer to match the server's own host blocks that while leaving same-page fetches
+    (which send a matching Origin) working.
+    """
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    if not origin:
+        return  # same-origin fetches from some clients omit it entirely
+    host = request.headers.get("host", "")
+    try:
+        from urllib.parse import urlparse
+
+        if urlparse(origin).netloc != host:
+            raise HTTPException(status_code=403, detail="Cross-origin config writes are not allowed")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=403, detail="Could not verify request origin") from None
+
+
 @APP.get("/")
 def index():
     # Inject disk-backed config objects into the served HTML (so UI starts in a consistent state).
@@ -5538,15 +6311,14 @@ def index():
         except Exception:
             return None
 
-    layout = _read_cfg("layout")
-    hotkeys = _read_cfg("hotkeys")
-    commands = _read_cfg("commands")
-    settings = _read_cfg("settings")
     html = INDEX_HTML
-    html = html.replace("__DISK_LAYOUT__", json.dumps(layout) if layout is not None else "null")
-    html = html.replace("__DISK_HOTKEYS__", json.dumps(hotkeys) if hotkeys is not None else "null")
-    html = html.replace("__DISK_COMMANDS__", json.dumps(commands) if commands is not None else "null")
-    html = html.replace("__DISK_SETTINGS__", json.dumps(settings) if settings is not None else "null")
+    for placeholder, name in (
+        ("__DISK_LAYOUT__", "layout"),
+        ("__DISK_HOTKEYS__", "hotkeys"),
+        ("__DISK_COMMANDS__", "commands"),
+        ("__DISK_SETTINGS__", "settings"),
+    ):
+        html = html.replace(placeholder, _json_for_inline_script(_read_cfg(name)))
     return HTMLResponse(html)
 
 
@@ -5567,6 +6339,7 @@ def config_load(name: str = Query(...)):
 
 @APP.post("/api/config/save")
 async def config_save(request: Request):
+    _require_same_origin(request)
     try:
         payload = await request.json()
         name = str(payload.get("name") or "")
@@ -5577,9 +6350,12 @@ async def config_save(request: Request):
     if not fname:
         raise HTTPException(status_code=400, detail="Unknown config name")
     try:
-        CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
+        data = _validate_config_payload(name, data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    try:
         p = CONFIGS_DIR / fname
-        p.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        _write_json_atomic(p, data)
         return JSONResponse({"ok": True, "name": name, "path": str(p)})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -5591,6 +6367,7 @@ async def config_save_as(request: Request):
     Save a config JSON payload to a user-chosen filename under Configs/.
     This is used by the Settings UI "Save As…" actions.
     """
+    _require_same_origin(request)
     try:
         payload = await request.json()
         kind = str(payload.get("kind") or "").strip().lower()
@@ -5603,14 +6380,19 @@ async def config_save_as(request: Request):
         raise HTTPException(status_code=400, detail="Unknown config kind")
     try:
         safe = _sanitize_cfg_filename(str(filename or ""))
-    except Exception as e:
+        data = _validate_config_payload(kind, data)
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
-        CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
         p = CONFIGS_DIR / safe
-        p.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        # Confirm the sanitized name still resolves inside Configs/ before writing.
+        if p.resolve().parent != CONFIGS_DIR.resolve():
+            raise HTTPException(status_code=400, detail="invalid filename")
+        _write_json_atomic(p, data)
         return JSONResponse({"ok": True, "kind": kind, "filename": safe, "path": str(p)})
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -5641,8 +6423,9 @@ def metadata(
     data_dir: str = Query(str(DATA_DIR_DEFAULT)),
     tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
 ):
+    symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
     try:
-        loaded = _load_day(symbol, day, Path(data_dir), tz_name, tf=tf)
+        loaded = _load_day(symbol, day, data_path, tz_name, tf=tf)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     lo, hi = loaded.bounds()
@@ -5651,11 +6434,13 @@ def metadata(
             "symbol": symbol,
             "day": day,
             "tz_name": tz_name,
-            "data_dir": str(Path(data_dir)),
+            "data_dir": str(data_path),
             "tf": loaded.tf,
             "start_ns": lo,
             "end_ns": hi,
-            "ohlcv_seconds": loaded.ohl_ts,
+            # Only the count, not the array: this used to serialize every bar timestamp for the day
+            # (~23k values at 1s), a multi-megabyte response for a "metadata" endpoint.
+            "ohlcv_bar_count": len(loaded.ohl_ts),
         }
     )
 
@@ -5670,7 +6455,12 @@ def catalog(
     Scan databento_out for applicable days/symbols and return a session list for the UI dropdown.
     Each entry includes the earliest bar timestamp (per symbol/day) in ET for quick "practice" loads.
     """
-    key = (str(data_dir), str(tz_name), int(limit))
+    try:
+        data_path = _resolve_data_dir(data_dir)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    key = (str(data_path), str(tz_name), int(limit))
     now = time.time()
     cached = _CATALOG_CACHE.get(key)
     if cached and (now - float(cached[0])) < _CATALOG_CACHE_TTL_S:
@@ -5679,11 +6469,11 @@ def catalog(
     try:
         from DataCatalog import scan_catalog  # Simulator/DataCatalog.py (local module)
 
-        items = scan_catalog(Path(data_dir), tz_name=tz_name)
+        items = scan_catalog(data_path, tz_name=tz_name)
         if limit:
             items = items[: int(limit)]
         payload: Dict[str, Any] = {
-            "data_dir": str(Path(data_dir)),
+            "data_dir": str(data_path),
             "tz_name": tz_name,
             "items": [
                 {
@@ -5703,6 +6493,46 @@ def catalog(
     return JSONResponse(payload)
 
 
+@APP.get("/api/news")
+def news(
+    symbol: str = Query(...),
+    day: str = Query(...),
+    data_dir: str = Query(str(DATA_DIR_DEFAULT)),
+    tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
+):
+    """
+    Return all breaking-news items for a (symbol, day), sorted ascending by publish time.
+
+    The UI fetches this once per load and reveals each headline as the replay playhead reaches
+    its ts_ns, so catalysts appear in sync with the book/tape/chart (and across popped-out tabs).
+    Optional dataset: returns an empty list when news.<DAY>.parquet is absent.
+    """
+    symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+    try:
+        items = _load_news(symbol, day, data_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    et_tz = None
+    if ZoneInfo is not None:
+        try:
+            et_tz = ZoneInfo(tz_name)
+        except Exception:
+            et_tz = None
+
+    out = []
+    for it in items:
+        et = ""
+        if et_tz is not None:
+            try:
+                et = datetime.fromtimestamp(it["ts_ns"] / 1e9, tz=et_tz).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                et = ""
+        out.append({**it, "et": et})
+
+    return JSONResponse({"symbol": symbol, "day": day, "count": len(out), "items": out})
+
+
 @APP.get("/api/snapshot")
 def snapshot(
     symbol: str = Query(...),
@@ -5713,8 +6543,9 @@ def snapshot(
     data_dir: str = Query(str(DATA_DIR_DEFAULT)),
     tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
 ):
+    symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
     try:
-        loaded = _load_day(symbol, day, Path(data_dir), tz_name, tf=tf)
+        loaded = _load_day(symbol, day, data_path, tz_name, tf=tf)
         if ts_ns is None:
             if ts is None:
                 raise ValueError("Provide either ts or ts_ns")
@@ -5725,35 +6556,37 @@ def snapshot(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
-        ts_eff, warn = _resolve_effective_ts(loaded, ts_ns)
+        # Range validation only. The snapped bucket start is NOT used as the playhead: snapping it
+        # rewound the clock by up to a full timeframe (five minutes on a 5m chart) while the book and
+        # tape stayed at the requested time, so the three panes disagreed about "now". /api/stream
+        # already starts at the exact requested time; the snapshot now matches it.
+        _snapped, warn = _resolve_effective_ts(loaded, ts_ns)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    ts_book, book = _book_at_or_before(loaded, ts_eff)
-    trades = _trades_before(loaded, ts_eff, limit=60)
+    playhead_ns = int(ts_ns)
+
+    # Book and tape are continuous and need no bucket snapping.
+    ts_book, book = _book_at_or_before(loaded, playhead_ns)
+    trades = _trades_before(loaded, playhead_ns, limit=60)
 
     # Chart context: show at least 20 bars prior (when available), regardless of TF.
-    tf_ns = {
-        "1s": int(1e9),
-        "10s": int(10e9),
-        "1m": int(60e9),
-        "5m": int(300e9),
-    }.get(loaded.tf, int(1e9))
+    tf_ns = _TF_NS.get(loaded.tf, int(1e9))
     window_start = max(
-        loaded.ohl_ts[0] if loaded.ohl_ts else ts_eff,
-        ts_eff - int(20 * tf_ns),
+        loaded.ohl_ts[0] if loaded.ohl_ts else playhead_ns,
+        playhead_ns - int(20 * tf_ns),
     )
-    candles = _candles_window(loaded, window_start, ts_eff)
+    # _candles_window excludes any bar still in progress at playhead_ns.
+    candles = _candles_window(loaded, window_start, playhead_ns)
 
-    # effective = requested timestamp; book might be slightly before if no update at exact second
     return JSONResponse(
         {
             "ts_requested": int(ts_ns),
-            "ts_effective": int(ts_eff),
+            "ts_effective": playhead_ns,
             "book": book,
             "trades": trades,
             "candles": candles,
-            "book_ts": int(ts_book),
+            "book_ts": int(ts_book) if ts_book is not None else None,
             "tf": loaded.tf,
             "warning": warn,
         }
@@ -5771,37 +6604,69 @@ def candles_window(
     tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
 ):
     """
-    Return a candles-only window ending at end_ts_ns (snapped to the latest OHLCV bucket at or before).
+    Return a candles-only window of bars that have closed at or before end_ts_ns.
     Useful for zooming/panning back without loading book/trades.
     """
+    symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
     try:
-        loaded = _load_day(symbol, day, Path(data_dir), tz_name, tf=tf)
+        loaded = _load_day(symbol, day, data_path, tz_name, tf=tf)
         end_ts_ns = int(end_ts_ns)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
-        end_eff, warn = _resolve_effective_ts(loaded, end_ts_ns)
+        # Range validation only; see the note in /api/snapshot about not snapping the playhead.
+        _snapped, warn = _resolve_effective_ts(loaded, end_ts_ns)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    tf_ns = {
-        "1s": int(1e9),
-        "10s": int(10e9),
-        "1m": int(60e9),
-        "5m": int(300e9),
-    }.get(loaded.tf, int(1e9))
-
-    start_ns = max(loaded.ohl_ts[0] if loaded.ohl_ts else end_eff, int(end_eff) - int(bars) * tf_ns)
-    candles = _candles_window(loaded, start_ns, int(end_eff))
+    tf_ns = _TF_NS.get(loaded.tf, int(1e9))
+    end_ns = int(end_ts_ns)
+    start_ns = max(loaded.ohl_ts[0] if loaded.ohl_ts else end_ns, end_ns - int(bars) * tf_ns)
+    candles = _candles_window(loaded, start_ns, end_ns)
     return JSONResponse(
         {
             "tf": loaded.tf,
-            "end_effective": int(end_eff),
+            "end_effective": end_ns,
             "warning": warn,
             "candles": candles,
         }
     )
+
+
+@APP.get("/api/warm")
+def warm(
+    symbol: str = Query(...),
+    day: str = Query(...),
+    tfs: str = Query("1s,10s,1m,5m", description="Comma-separated timeframes to preload into the in-memory cache."),
+    data_dir: str = Query(str(DATA_DIR_DEFAULT)),
+    tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
+):
+    """
+    Warm the in-memory cache for a (symbol, day): load the book/tape once plus each requested
+    timeframe's OHLCV. Intended to be called fire-and-forget right after a snapshot loads so the
+    first Play (and any timeframe switch) does not block on a multi-second parquet read.
+
+    This is a sync endpoint, so FastAPI runs it in a worker thread and it won't stall the event loop.
+    """
+    symbol, day, dd = _validate_request_params(symbol, day, data_dir)
+    requested = [t.strip() for t in str(tfs).split(",") if t.strip() in _TF_NS]
+    if not requested:
+        requested = ["1s"]
+    loaded: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    try:
+        _load_booktape(symbol, day, dd)
+        loaded["booktape"] = True
+    except Exception as e:
+        errors["booktape"] = str(e)
+    for t in requested:
+        try:
+            d = _load_day(symbol, day, dd, tz_name, tf=t)
+            loaded[t] = len(d.ohl_ts)
+        except Exception as e:
+            errors[t] = str(e)
+    return JSONResponse({"symbol": symbol, "day": day, "loaded": loaded, "errors": errors})
 
 
 async def _aiter_stream(
@@ -5810,6 +6675,7 @@ async def _aiter_stream(
     speed: float,
     request: Request,
     what: str,
+    max_idle_s: float = MAX_IDLE_SLEEP_S_DEFAULT,
 ) -> Iterable[bytes]:
     """
     Server-sent event stream.
@@ -5817,6 +6683,8 @@ async def _aiter_stream(
       - "all": book + trades + candles
       - "booktrades": book + trades only
       - "candles": candles only
+    max_idle_s: clamp the wall-clock wait between consecutive events (0/None disables). Long dead
+      gaps fast-forward instead of stalling the UI; timestamps still advance to the true next event.
     """
     what = (what or "all").strip().lower()
     if what not in ("all", "booktrades", "candles"):
@@ -5824,7 +6692,15 @@ async def _aiter_stream(
     # Start indices
     i_b = _bisect_left(day.mbp_ts, start_ts_ns) if what in ("all", "booktrades") else len(day.mbp_ts)
     i_t = _bisect_left(day.trd_ts, start_ts_ns) if (day.trd_ts and what in ("all", "booktrades")) else len(day.trd_ts)
-    i_c = _bisect_left(day.ohl_ts, start_ts_ns) if (day.ohl_ts and what in ("all", "candles")) else len(day.ohl_ts)
+    # Candles are emitted at bucket CLOSE (t + tf_ns), never at bucket open, so the client can
+    # never see a completed bar before the replay clock has passed through it. Start at the first
+    # bar that closes strictly after start_ts_ns (earlier bars were already sent in the snapshot).
+    tf_ns = _TF_NS.get(day.tf, int(1e9))
+    i_c = (
+        _bisect_right(day.ohl_ts, int(start_ts_ns) - tf_ns)
+        if (day.ohl_ts and what in ("all", "candles"))
+        else len(day.ohl_ts)
+    )
 
     prev_ts = start_ts_ns
 
@@ -5847,6 +6723,10 @@ async def _aiter_stream(
     def _candle_msg(i: int) -> Dict[str, Any]:
         return {
             "type": "candle",
+            # ts_event is the bar's CLOSE, i.e. the moment this bar became observable. Candles used
+            # to carry no ts_event at all, so the client could not advance its playhead from them and
+            # had to buffer every bar until an unrelated book/trade event moved the clock forward.
+            "ts_event": int(day.ohl_ts[i]) + tf_ns,
             "t": int(day.ohl_ts[i]),
             "o": _price_to_float(day.ohl_o[i]),
             "h": _price_to_float(day.ohl_h[i]),
@@ -5869,7 +6749,7 @@ async def _aiter_stream(
                 next_ts = ts
                 src = "t"
         if i_c < len(day.ohl_ts):
-            ts = day.ohl_ts[i_c]
+            ts = day.ohl_ts[i_c] + tf_ns
             if next_ts is None or ts < next_ts:
                 next_ts = ts
                 src = "c"
@@ -5882,6 +6762,9 @@ async def _aiter_stream(
         dt_ns = max(0, int(next_ts) - int(prev_ts))
         prev_ts = int(next_ts)
         sleep_s = (dt_ns / 1e9) / max(0.0001, float(speed))
+        # Clamp long dead gaps so the UI fast-forwards instead of freezing (timestamp still jumps).
+        if max_idle_s and max_idle_s > 0 and sleep_s > max_idle_s:
+            sleep_s = float(max_idle_s)
         # IMPORTANT: keep stream "real-time" relative to speed.
         # We chunk long sleeps to stay responsive, but we must pay back the full sleep.
         remaining = float(sleep_s)
@@ -5906,12 +6789,136 @@ async def _aiter_stream(
                 items.append(_trade_msg(i_t))
                 i_t += 1
         if what in ("all", "candles"):
-            while i_c < len(day.ohl_ts) and int(day.ohl_ts[i_c]) == ts0:
+            while i_c < len(day.ohl_ts) and int(day.ohl_ts[i_c]) + tf_ns == ts0:
                 items.append(_candle_msg(i_c))
                 i_c += 1
 
         if not items:
             # Shouldn't happen, but keep the stream moving.
+            continue
+        if len(items) == 1:
+            yield emit(items[0])
+        else:
+            yield emit({"type": "batch", "ts_event": ts0, "items": items})
+
+
+async def _aiter_stream_multi(
+    booktape: LoadedDay,
+    ohlcv_by_tf: Dict[str, LoadedDay],
+    start_ts_ns: int,
+    speed: float,
+    request: Request,
+    include_booktrades: bool,
+    max_idle_s: float = MAX_IDLE_SLEEP_S_DEFAULT,
+) -> Iterable[bytes]:
+    """
+    Single multiplexed SSE stream: book + trades + candles for MULTIPLE timeframes at once.
+
+    Replaces the previous "one SSE per chart + one for book/tape" fan-out (N independent server
+    iterations of the same day) with a single merged cursor. Candle items are tagged with their
+    timeframe ("tf") so the client can route each one to the matching chart(s).
+    """
+    mbp_ts = booktape.mbp_ts
+    trd_ts = booktape.trd_ts
+
+    i_b = _bisect_left(mbp_ts, start_ts_ns) if include_booktrades else len(mbp_ts)
+    i_t = _bisect_left(trd_ts, start_ts_ns) if (trd_ts and include_booktrades) else len(trd_ts)
+
+    # Per-timeframe candle cursors. Each timeframe's bars are emitted at their own bucket CLOSE
+    # (t + tf_ns) so no chart can reveal a completed bar before the replay clock passes through it.
+    tfs = list(ohlcv_by_tf.keys())
+    tf_ns_by_tf: Dict[str, int] = {tf: _TF_NS.get(tf, int(1e9)) for tf in tfs}
+    i_c: Dict[str, int] = {}
+    for tf in tfs:
+        ohl_ts = ohlcv_by_tf[tf].ohl_ts
+        i_c[tf] = _bisect_right(ohl_ts, int(start_ts_ns) - tf_ns_by_tf[tf]) if ohl_ts else 0
+
+    prev_ts = start_ts_ns
+
+    def emit(obj: Dict[str, Any]) -> bytes:
+        return f"data: {json.dumps(obj, separators=(',',':'))}\n\n".encode("utf-8")
+
+    def _book_msg(i: int) -> Dict[str, Any]:
+        bids = [[_price_to_float(booktape.bid_px[i][j]), int(booktape.bid_sz[i][j])] for j in range(10)]
+        asks = [[_price_to_float(booktape.ask_px[i][j]), int(booktape.ask_sz[i][j])] for j in range(10)]
+        return {"type": "book", "ts_event": int(mbp_ts[i]), "bids": bids, "asks": asks}
+
+    def _trade_msg(i: int) -> Dict[str, Any]:
+        return {
+            "type": "trade",
+            "ts_event": int(trd_ts[i]),
+            "price": _price_to_float(booktape.trd_px[i]),
+            "size": int(booktape.trd_sz[i]),
+        }
+
+    def _candle_msg(tf: str, i: int) -> Dict[str, Any]:
+        d = ohlcv_by_tf[tf]
+        return {
+            "type": "candle",
+            "tf": tf,
+            # See the note in _aiter_stream: ts_event is the bar CLOSE, the moment it is observable.
+            "ts_event": int(d.ohl_ts[i]) + tf_ns_by_tf[tf],
+            "t": int(d.ohl_ts[i]),
+            "o": _price_to_float(d.ohl_o[i]),
+            "h": _price_to_float(d.ohl_h[i]),
+            "l": _price_to_float(d.ohl_l[i]),
+            "c": _price_to_float(d.ohl_c[i]),
+            "v": int(d.ohl_v[i]),
+        }
+
+    while True:
+        if await request.is_disconnected():
+            return
+
+        next_ts: Optional[int] = None
+        if i_b < len(mbp_ts):
+            next_ts = mbp_ts[i_b]
+        if i_t < len(trd_ts):
+            ts = trd_ts[i_t]
+            if next_ts is None or ts < next_ts:
+                next_ts = ts
+        for tf in tfs:
+            ohl_ts = ohlcv_by_tf[tf].ohl_ts
+            ci = i_c[tf]
+            if ci < len(ohl_ts):
+                ts = ohl_ts[ci] + tf_ns_by_tf[tf]
+                if next_ts is None or ts < next_ts:
+                    next_ts = ts
+
+        if next_ts is None:
+            yield emit({"type": "eos"})
+            return
+
+        dt_ns = max(0, int(next_ts) - int(prev_ts))
+        prev_ts = int(next_ts)
+        sleep_s = (dt_ns / 1e9) / max(0.0001, float(speed))
+        if max_idle_s and max_idle_s > 0 and sleep_s > max_idle_s:
+            sleep_s = float(max_idle_s)
+        remaining = float(sleep_s)
+        while remaining > 0:
+            if await request.is_disconnected():
+                return
+            chunk = 0.25 if remaining > 0.25 else remaining
+            await asyncio.sleep(chunk)
+            remaining -= chunk
+
+        items: List[Dict[str, Any]] = []
+        ts0 = int(next_ts)
+        # Deterministic tie ordering: book, then trade, then candles (by tf order).
+        if include_booktrades:
+            while i_b < len(mbp_ts) and int(mbp_ts[i_b]) == ts0:
+                items.append(_book_msg(i_b))
+                i_b += 1
+            while i_t < len(trd_ts) and int(trd_ts[i_t]) == ts0:
+                items.append(_trade_msg(i_t))
+                i_t += 1
+        for tf in tfs:
+            ohl_ts = ohlcv_by_tf[tf].ohl_ts
+            while i_c[tf] < len(ohl_ts) and int(ohl_ts[i_c[tf]]) + tf_ns_by_tf[tf] == ts0:
+                items.append(_candle_msg(tf, i_c[tf]))
+                i_c[tf] += 1
+
+        if not items:
             continue
         if len(items) == 1:
             yield emit(items[0])
@@ -5928,12 +6935,57 @@ async def stream(
     ts_ns: Optional[int] = Query(None, description="UTC epoch ns. If provided, overrides ts."),
     speed: float = Query(1.0),
     tf: str = Query("1s"),
+    tfs: Optional[str] = Query(
+        None,
+        description="Comma-separated timeframes to multiplex candles for in ONE stream (e.g. '1s,1m,5m'). When set, candle items are tagged with 'tf'.",
+    ),
     what: str = Query("all", description="all | booktrades | candles"),
+    max_idle: Optional[float] = Query(
+        None,
+        description="Clamp wall-clock seconds between events so dead gaps fast-forward. Defaults to server SIM_MAX_IDLE_S.",
+    ),
     data_dir: str = Query(str(DATA_DIR_DEFAULT)),
     tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
 ):
+    # Validate the pacing knobs. `speed` reached asyncio.sleep() unchecked: NaN made every sleep
+    # NaN (the stream stalled forever holding the loaded day in memory), and a negative value made
+    # dt_ns/speed negative so the whole session was emitted in one burst with no pacing at all.
+    if not (speed == speed) or speed <= 0:  # NaN-safe
+        raise HTTPException(status_code=400, detail="speed must be a finite number > 0")
+    if speed > MAX_STREAM_SPEED:
+        raise HTTPException(status_code=400, detail=f"speed must be <= {MAX_STREAM_SPEED}")
+    if max_idle is None:
+        max_idle_s = MAX_IDLE_SLEEP_S_DEFAULT
+    else:
+        max_idle_s = float(max_idle)
+        if not (max_idle_s == max_idle_s) or max_idle_s < 0:
+            raise HTTPException(status_code=400, detail="max_idle must be a finite number >= 0")
+
+    what = (what or "all").strip().lower()
+    if what not in ("all", "booktrades", "candles"):
+        raise HTTPException(status_code=400, detail="what must be one of: all, booktrades, candles")
+
+    # Parse the (optional) multiplexed timeframe list.
+    tf_list: List[str] = []
+    if tfs:
+        seen = set()
+        for raw in str(tfs).split(","):
+            t = raw.strip()
+            if t and t in _TF_NS and t not in seen:
+                seen.add(t)
+                tf_list.append(t)
+        if not tf_list:
+            raise HTTPException(status_code=400, detail=f"tfs contained no known timeframe (allowed: {sorted(_TF_NS)})")
+
+    symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+
     try:
-        loaded = _load_day(symbol, day, Path(data_dir), tz_name, tf=tf)
+        # Resolve the playhead timestamp against the base timeframe's OHLCV grid.
+        # NOTE: run_in_threadpool -- a cold (symbol, day) is a multi-second, multi-gigabyte parquet
+        # read. Doing it inline in this async endpoint blocked the whole event loop, freezing every
+        # other request and every other client's in-flight stream.
+        base_tf = tf_list[0] if tf_list else tf
+        loaded = await run_in_threadpool(_load_day, symbol, day, data_path, tz_name, base_tf)
         if ts_ns is None:
             if ts is None:
                 raise ValueError("Provide either ts or ts_ns")
@@ -5944,14 +6996,57 @@ async def stream(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
-        ts_eff, _ = _resolve_effective_ts(loaded, ts_ns)
+        # Validate the requested time is within the data range, but DO NOT use the snapped-back
+        # value as the stream cursor. _resolve_effective_ts() snaps to the latest OHLCV bucket
+        # boundary of the base timeframe (e.g. down to the second for 1s, or down to the minute
+        # for 1m). Using that as the start makes the replay REWIND by up to one bucket on every
+        # resume: the server re-emits (and re-sleeps through) already-seen book/trade events while
+        # the client's monotonic guards drop them, so the tape freezes, the book flickers backward,
+        # the "Now" clock stalls, and the chart desyncs until the stream catches back up to the
+        # true playhead. Start the stream at the EXACT requested playhead instead.
+        _ts_eff, _ = _resolve_effective_ts(loaded, ts_ns)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+    start_ns = int(ts_ns)
+
+    # Multiplexed mode: one stream carries book + trades + candles for every requested timeframe.
+    if tf_list:
+        ohlcv_by_tf: Dict[str, LoadedDay] = {}
+        try:
+            for t in tf_list:
+                ohlcv_by_tf[t] = await run_in_threadpool(_load_day, symbol, day, data_path, tz_name, t)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        include_bt = what in ("all", "booktrades")
+
+        async def gen_multi() -> Iterable[bytes]:
+            yield b"retry: 1000\n\n"
+            async for chunk in _aiter_stream_multi(
+                loaded,
+                ohlcv_by_tf,
+                start_ns,
+                speed,
+                request,
+                include_booktrades=include_bt,
+                max_idle_s=max_idle_s,
+            ):
+                yield chunk
+
+        return StreamingResponse(
+            gen_multi(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def gen() -> Iterable[bytes]:
         # If client disconnects, we stop yielding.
         yield b"retry: 1000\n\n"
-        async for chunk in _aiter_stream(loaded, ts_eff, speed, request, what=what):
+        async for chunk in _aiter_stream(loaded, start_ns, speed, request, what=what, max_idle_s=max_idle_s):
             yield chunk
 
     return StreamingResponse(

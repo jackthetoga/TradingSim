@@ -1,0 +1,10 @@
+{
+  "allowShorting": false,
+  "buyingPower": 10000,
+  "buyingPowerEnabled": true,
+  "latencyEnabled": true,
+  "latencyMs": 150,
+  "slippageEnabled": true,
+  "slippageTicks": 1,
+  "version": 1
+}

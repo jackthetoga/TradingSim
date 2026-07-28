@@ -281,7 +281,7 @@ Implementation notes:
 
 Download new data:
 conda activate TradingProject
-DATABENTO_API_KEY='db-8s3HfiJfeMWcuf4QHPWkmmEvspMNW' python3 /Users/zizizink/Documents/TradingProject/Data/download_day_databento.py \
+DATABENTO_API_KEY="$(cat Data/.databento_key)" python3 Data/download_day_databento.py \
   --day <> \
   --symbols <>\
   --tz America/New_York \

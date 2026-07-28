@@ -1,0 +1,16 @@
+{
+  "name": "tradingsim",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Tooling for the TradingSim replay simulator frontend.",
+  "scripts": {
+    "extract": "node tools/extract_frontend.mjs",
+    "lint": "npm run extract && eslint --no-config-lookup -c eslint.config.mjs build/frontend.js",
+    "test": "npm run extract && node --test \"test/**/*.test.js\"",
+    "check": "npm run lint && npm test"
+  },
+  "devDependencies": {
+    "eslint": "^9.15.0"
+  }
+}

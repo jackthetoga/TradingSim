@@ -11,13 +11,24 @@ import shutil
 import tempfile
 from typing import Sequence
 
-import databento as db
 import os
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+
+def _require_databento():
+    """
+    Import the databento SDK on demand.
+
+    It used to be a module-level import, which meant the documented `--build-derived-only` path
+    ("no API key required and no network calls") could not even start without the paid vendor SDK
+    installed -- and neither could the bar-building functions, which is why they had no tests.
+    """
+    import databento as db  # noqa: PLC0415 - deliberately deferred; see docstring
+    return db
 
 
 @dataclass(frozen=True)
@@ -40,8 +51,45 @@ class SessionWindow:
         return start_local.astimezone(ZoneInfo("UTC")), end_local.astimezone(ZoneInfo("UTC"))
 
 
+# Slack when comparing an existing file's coverage against a requested window. A session rarely
+# has a print in its first or last few minutes (especially pre-market), so demanding exact bounds
+# would warn on every complete file.
+COVERAGE_TOLERANCE_NS = 15 * 60 * 1_000_000_000
+
+
+def _ts_to_ns(dt: datetime) -> int:
+    """Exact UTC epoch nanoseconds for an aware datetime (naive input is treated as UTC)."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+    delta = dt.astimezone(ZoneInfo("UTC")) - datetime(1970, 1, 1, tzinfo=ZoneInfo("UTC"))
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
 def _ensure_dir(p: Path) -> None:
     p.mkdir(parents=True, exist_ok=True)
+
+
+def _write_parquet_atomic(table: pa.Table, out_path: Path) -> Path:
+    """
+    Write a parquet file atomically: build a sibling temp file, then rename over the target.
+
+    Writing straight onto a live day file meant an interrupt, a network drop or a full disk left a
+    truncated parquet where good (already-paid-for) data used to be. os.replace is atomic within a
+    filesystem, so a reader either sees the old file or the complete new one.
+    """
+    out_path = Path(out_path)
+    _ensure_dir(out_path.parent)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    try:
+        pq.write_table(table, tmp)
+        os.replace(tmp, out_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return out_path
 
 
 def _existing_symbols_in_parquet(parquet_path: Path) -> set[str]:
@@ -70,6 +118,42 @@ def _existing_symbols_in_parquet(parquet_path: Path) -> set[str]:
     # Drop nulls if present
     out.discard(None)  # type: ignore[arg-type]
     return out
+
+
+def _symbol_time_coverage(parquet_path: Path) -> dict[str, tuple[int, int]]:
+    """
+    Return {symbol: (min_ts_ns, max_ts_ns)} for an existing parquet file.
+
+    Symbol presence alone does not mean the file covers the window you are asking for: a first run
+    with --start-time 09:30 and a second with 04:00 would otherwise skip the symbol as "already
+    present" and leave a truncated session that replays as a silently incomplete day.
+    """
+    if not parquet_path.exists():
+        return {}
+
+    pf = pq.ParquetFile(parquet_path)
+    if "symbol" not in pf.schema.names or "ts_event" not in pf.schema.names:
+        return {}
+
+    cov: dict[str, tuple[int, int]] = {}
+    for batch in pf.iter_batches(columns=["symbol", "ts_event"], batch_size=250_000):
+        tbl = pa.Table.from_batches([batch])
+        ts = tbl.column("ts_event")
+        if pa.types.is_timestamp(ts.type):
+            ts = ts.cast(pa.int64())
+        grouped = pa.Table.from_arrays(
+            [tbl.column("symbol").cast(pa.string()), ts], names=["symbol", "ts"]
+        ).group_by("symbol").aggregate([("ts", "min"), ("ts", "max")])
+
+        syms = grouped.column("symbol").to_pylist()
+        mins = grouped.column("ts_min").to_pylist()
+        maxs = grouped.column("ts_max").to_pylist()
+        for sym, lo, hi in zip(syms, mins, maxs):
+            if sym is None or lo is None or hi is None:
+                continue
+            prev = cov.get(sym)
+            cov[sym] = (min(prev[0], lo), max(prev[1], hi)) if prev else (int(lo), int(hi))
+    return cov
 
 
 def _merge_parquets_concat(
@@ -204,6 +288,24 @@ def fetch_to_parquet_incremental(
 
     existing = _existing_symbols_in_parquet(out_path)
     missing = [s for s in desired if s not in existing]
+
+    # A symbol already in the file may still be short of the requested window.
+    coverage = _symbol_time_coverage(out_path)
+    want_lo, want_hi = _ts_to_ns(start), _ts_to_ns(end)
+    short = [
+        s for s in desired
+        if s in existing and s in coverage
+        and (coverage[s][0] > want_lo + COVERAGE_TOLERANCE_NS
+             or coverage[s][1] < want_hi - COVERAGE_TOLERANCE_NS)
+    ]
+    if short:
+        print(
+            f"WARNING ({dataset}/{schema}) in {out_path.name}: {short} present but covering a "
+            f"narrower window than requested "
+            f"[{start.isoformat()} .. {end.isoformat()}]. Re-run with --overwrite to refetch the "
+            f"full window; keeping existing rows for now."
+        )
+
     if not missing:
         print(f"Already present ({dataset}/{schema}) in {out_path.name}: {sorted(existing)}")
         return out_path
@@ -620,36 +722,69 @@ def build_bars_from_ohlcv_1s(
         ]
     ).rename_columns(["symbol", "_bucket_start_ns", "high", "low", "volume", "_ts_min", "_ts_max"])
 
-    # Lookup (symbol, ts_ns) -> open/close values (using the earliest and latest 1s rows in the bucket).
-    # For 1s bars, (symbol, ts_ns) is typically unique; if not, the sort above makes selection stable.
-    base = pa.table({"symbol": table["symbol"], "_ts_ns": table["_ts_ns"], "_open": table["open"], "_close": table["close"]})
-    open_keys = pa.table({"symbol": agg["symbol"], "_ts_ns": agg["_ts_min"]})
-    close_keys = pa.table({"symbol": agg["symbol"], "_ts_ns": agg["_ts_max"]})
-    open_joined = open_keys.join(base, keys=["symbol", "_ts_ns"], join_type="left outer")
-    close_joined = close_keys.join(base, keys=["symbol", "_ts_ns"], join_type="left outer")
+    # Resolve each bucket's open/close from the earliest/latest 1s row in that bucket.
+    #
+    # This used to build two independent `Table.join()` results and read `open` from one, `close`
+    # from the other and `high`/`low` from `agg`, assuming all three came back in the same row order.
+    # pyarrow's hash join gives no such guarantee: above roughly 32k left-hand rows Acero
+    # parallelizes and the output order changes, so every bar silently took its open and close from
+    # a DIFFERENT symbol. That produced candles whose open/close sat far outside their own high/low,
+    # with nothing raised. Existing files were small enough to escape it, but ~26 symbols in one day
+    # is enough to cross the threshold.
+    #
+    # Instead, index the sorted source rows directly. `table` is already sorted by
+    # (symbol, ts_event), and _ts_min/_ts_max are real values from it, so a positional lookup keyed
+    # on (symbol, _ts_ns) is exact and order-preserving by construction.
+    sym_col = table["symbol"].to_pylist()
+    ts_col = table["_ts_ns"].to_pylist()
+    open_col = table["open"].to_pylist()
+    close_col = table["close"].to_pylist()
 
-    # Drop buckets where open/close lookups failed (best-effort; should be rare).
-    has_open = pc.is_valid(open_joined["_open"])
-    has_close = pc.is_valid(close_joined["_close"])
-    keep = pc.and_(has_open, has_close)
-    agg = agg.filter(keep)
-    open_joined = open_joined.filter(keep)
-    close_joined = close_joined.filter(keep)
+    # First and last occurrence of each (symbol, ts_ns). Duplicate 1s rows for the same key can
+    # occur when day files have been merged, so keep first-open / last-close semantics.
+    first_idx: dict[tuple[object, int], int] = {}
+    last_idx: dict[tuple[object, int], int] = {}
+    for i, (s, t) in enumerate(zip(sym_col, ts_col)):
+        key = (s, t)
+        if key not in first_idx:
+            first_idx[key] = i
+        last_idx[key] = i
+
+    agg_sym = agg["symbol"].to_pylist()
+    agg_tmin = agg["_ts_min"].to_pylist()
+    agg_tmax = agg["_ts_max"].to_pylist()
+
+    opens: list[object] = []
+    closes: list[object] = []
+    keep_mask: list[bool] = []
+    for s, tmin, tmax in zip(agg_sym, agg_tmin, agg_tmax):
+        oi = first_idx.get((s, tmin))
+        ci = last_idx.get((s, tmax))
+        if oi is None or ci is None or open_col[oi] is None or close_col[ci] is None:
+            opens.append(None)
+            closes.append(None)
+            keep_mask.append(False)
+            continue
+        opens.append(open_col[oi])
+        closes.append(close_col[ci])
+        keep_mask.append(True)
 
     out = pa.table(
         {
             "symbol": agg["symbol"],
             # output ts is bucket start as timestamp[ns, tz=UTC]
             "ts": pc.cast(agg["_bucket_start_ns"], pa.timestamp("ns", tz="UTC")),
-            "open": open_joined["_open"],
+            "open": pa.array(opens, type=table.schema.field("open").type),
             "high": agg["high"],
             "low": agg["low"],
-            "close": close_joined["_close"],
+            "close": pa.array(closes, type=table.schema.field("close").type),
             "volume": agg["volume"],
         }
     )
+    if not all(keep_mask):
+        out = out.filter(pa.array(keep_mask))
 
-    pq.write_table(out, out_path)
+    _write_parquet_atomic(out, out_path)
     return out_path
 
 
@@ -696,7 +831,7 @@ def download_day(
 
     start, end = window.bounds(day)
 
-    client = db.Historical()  # uses DATABENTO_API_KEY env var
+    client = _require_databento().Historical()  # uses DATABENTO_API_KEY env var
 
     # 1) Near-consolidated tape + bars
     trades_path = out / f"EQUS.MINI.{day}.trades.parquet"
