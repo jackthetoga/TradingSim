@@ -16,20 +16,24 @@ Then open:
 from __future__ import annotations
 
 import os
+import functools
 import json
+import random
 import time
 import asyncio
 import re
+import subprocess
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 import numpy as np
 import pyarrow as pa
@@ -44,6 +48,13 @@ except Exception:  # pragma: no cover
 
 APP = FastAPI()
 
+# Vendored browser assets (currently just the pinned Lightweight Charts build). Served locally so
+# the charting engine cannot change version underneath a running install and so errors thrown
+# inside it are same-origin, and therefore readable, instead of an opaque "Script error.".
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+if STATIC_DIR.is_dir():
+    APP.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
 # Config persistence (saved to disk)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS_DIR = PROJECT_ROOT / "Configs"
@@ -54,8 +65,12 @@ CONFIGS_ALLOWED = {
     "settings": "settings.json",
 }
 
-# Default data location (Databento parquet outputs)
-DATA_DIR_DEFAULT = PROJECT_ROOT / "databento_out"
+# Default data location (Databento parquet outputs). SIM_DATA_DIR overrides it — the
+# main use is pointing the UI at the TRF-cleaned corpus copy (databento_out/clean,
+# exported by RCTrader tools/export_clean_tape.py) for visual inspection.
+DATA_DIR_DEFAULT = Path(
+    os.environ.get("SIM_DATA_DIR", "") or (PROJECT_ROOT / "databento_out")
+).expanduser()
 LOCAL_TZ_NAME_DEFAULT = "America/New_York"
 FIXED_PRICE_SCALE = 1_000_000_000  # legacy: Databento "fixed" price_type uses 1e9 scaling
 
@@ -155,8 +170,17 @@ INDEX_HTML = r"""
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>Sim Replay: LVL2 + Tape + Chart</title>
-  <!-- TradingView Lightweight Charts (standalone build). -->
-  <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+  <!--
+    TradingView Lightweight Charts, served from Simulator/static rather than a CDN.
+
+    This used to point at an UNVERSIONED unpkg URL, which meant three things. The charting engine
+    could change major version underneath a running install with no code change (unpkg re-resolves
+    "latest" every 60s, and v5 removed addCandlestickSeries and setMarkers). Any error thrown inside
+    a cross-origin script is reported to window.onerror as an opaque "Script error." with no message,
+    file or line, so real chart failures were unreadable. And the replay simply had no charts without
+    internet. Pinning locally makes the build deterministic and its failures legible.
+  -->
+  <script src="/static/lightweight-charts.standalone.production.js"></script>
   <style>
     :root {
       --bg: #0b0f14;
@@ -168,19 +192,84 @@ INDEX_HTML = r"""
       --bid: #25d366;
       --mid: #e6edf3;
       --warn: #ffcc00;
+      --panel2: #0f1723;
+      --text: var(--fg);
+      --border: var(--grid);
+      --focus: #6cb6ff;
     }
     body { margin: 0; background: var(--bg); color: var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
-    .topbar { padding: 12px 14px; border-bottom: 1px solid var(--grid); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .topbar { padding: 8px 14px; border-bottom: 1px solid var(--grid); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .topbar input, .topbar select, .topbar button {
       background: #0f1723; border: 1px solid var(--grid); color: var(--fg); padding: 6px 8px; border-radius: 8px;
     }
+    .topbar input[type="date"], .topbar input[type="time"] { color-scheme: dark; font-variant-numeric: tabular-nums; }
     .topbar button { cursor: pointer; }
+    .topbar button:disabled { opacity: 0.45; cursor: not-allowed; }
     .topbar button.primary { background: #14304f; border-color: #2f5a8a; }
     .topbar button.danger { background: #3a1820; border-color: #7f2a3a; }
+    .topbar button.playing { background: #3a1820; border-color: #7f2a3a; }
     .topbar label { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 12px; }
-    .topbar .spacer { flex: 1; }
+    .topbar .spacer { flex: 0 0 0; }
+    /* Status, error and clock shrink (with ellipsis) rather than wrapping the bar onto a second row. */
+    .tbRight { display: flex; align-items: center; justify-content: flex-end; flex: 1 1 110px; min-width: 110px; }
+    .timeline #status, .timeline #err { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .timeline #status { font-size: 12px; }
+    .tbGroup { display: inline-flex; gap: 4px; align-items: center; }
+    .tbSep { width: 1px; align-self: stretch; background: var(--grid); margin: 0 2px; }
+    #play { min-width: 84px; font-weight: 800; }
+    .clock { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.05; font-variant-numeric: tabular-nums; }
+    .clockT { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 22px; font-weight: 900; color: var(--fg); letter-spacing: 0.5px; }
+    .clockD { color: var(--muted); font-size: 11px; }
     .error { color: #ff6b6b; font-size: 12px; }
+    #err:not(:empty) { cursor: pointer; }
     .hint { color: var(--muted); font-size: 12px; }
+
+    /* Keyboard focus must be visible everywhere (inputs, buttons, window controls). */
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+    button:focus:not(:focus-visible) { outline: none; }
+
+    /* Session picker (searchable replacement for a 250-entry <select>) */
+    .sessPick { position: relative; }
+    .sessPick input { width: 190px; }
+    .sessList { position: absolute; top: calc(100% + 4px); left: 0; width: 340px; max-height: 420px; overflow: auto;
+                display: none; z-index: 100001; background: rgba(15,23,35,0.98); border: 1px solid var(--grid);
+                border-radius: 10px; box-shadow: 0 20px 60px rgba(0,0,0,0.55); }
+    .sessList.open { display: block; }
+    .sessHead { position: sticky; top: 0; display: flex; gap: 6px; align-items: center; padding: 6px 8px;
+                background: rgba(15,23,35,0.98); border-bottom: 1px solid var(--grid); color: var(--muted); font-size: 11px; }
+    .sessHead .wbtn.on { background: #14304f; border-color: #2f5a8a; }
+    .sessItem { padding: 6px 10px; cursor: pointer; font-size: 13px; font-variant-numeric: tabular-nums; display: flex; justify-content: space-between; gap: 10px; }
+    .sessItem .sessSub { color: var(--muted); font-size: 12px; }
+    .sessItem.active, .sessItem:hover { background: rgba(51,161,255,0.16); }
+    .sessEmpty { padding: 10px; color: var(--muted); font-size: 12px; }
+
+    /* Timeline scrubber */
+    .timeline { display: flex; gap: 10px; align-items: center; padding: 4px 14px; border-bottom: 1px solid var(--grid); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .timeline input[type="range"] { flex: 1 1 200px; min-width: 120px; accent-color: #2f8aff; }
+    .timeline.empty input[type="range"] { opacity: 0.35; }
+
+    /* Toast notifications (fills, rejections, errors) */
+    .toasts { position: fixed; right: 14px; bottom: 14px; z-index: 200000; display: flex; flex-direction: column-reverse; gap: 8px; pointer-events: none; }
+    .toast { pointer-events: auto; min-width: 240px; max-width: 420px; padding: 9px 12px; border-radius: 10px; font-size: 13px;
+             background: rgba(15,23,35,0.97); border: 1px solid var(--grid); border-left-width: 4px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+             cursor: pointer; animation: toastIn 0.15s ease-out; font-variant-numeric: tabular-nums; }
+    .toast.buy { border-left-color: var(--bid); }
+    .toast.sell { border-left-color: var(--ask); }
+    .toast.error { border-left-color: #ff6b6b; color: #ffb3b3; }
+    .toast.info { border-left-color: #2f8aff; }
+    .toast .toastSub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+    @keyframes toastIn { from { transform: translateY(6px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+    /* Narrow screens: tighter top bar, clock inline. */
+    @media (max-width: 1280px) {
+      .topbar { gap: 6px; padding: 6px 8px; }
+      .topbar label { font-size: 11px; }
+      .sessPick input { width: 140px; }
+      .clockT { font-size: 18px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .toast, .newsItem.fresh { animation: none !important; }
+    }
 
     .layout { display: grid; grid-template-columns: 420px 1fr; gap: 12px; padding: 12px; }
     .panel { background: var(--panel); border: 1px solid var(--grid); border-radius: 12px; overflow: hidden; }
@@ -224,8 +313,13 @@ INDEX_HTML = r"""
 
     /* Tape */
     /* NOTE: keep tape window id as `tape` (for popout), but the scroll container is `tapeList`. */
-    #tapeList { height: 360px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 14px; background: #000; }
-    .tline { padding: 3px 8px; border-bottom: 1px solid rgba(34,48,69,0.35); display: grid; grid-template-columns: 140px 1fr 1fr; gap: 10px; background: #000; }
+    #tape .wbody { display: flex; flex-direction: column; gap: 6px; }
+    .tapeBar { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 12px; flex: 0 0 auto; }
+    .tapeBar input { width: 80px; background: #0f1723; border: 1px solid var(--grid); color: var(--fg); padding: 3px 6px; border-radius: 6px; }
+    #tapeList { flex: 1 1 auto; min-height: 80px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 14px; background: #000; }
+    .tline { padding: 3px 8px; border-bottom: 1px solid rgba(34,48,69,0.35); display: grid; grid-template-columns: minmax(9ch, 1.3fr) minmax(8ch, 1fr) minmax(5ch, 1fr); gap: 10px; background: #000; }
+    .tline > div:nth-child(2), .tline > div:nth-child(3) { text-align: right; }
+    .tline[hidden] { display: none; }
     .tline .ts { color: inherit; opacity: 0.9; font-weight: 900; }
     /* Keep the same trade classification rules, but move the color to the font (background stays black). */
     .t-ask { color: rgba(37,211,102,0.95); font-weight: 900; }
@@ -240,32 +334,56 @@ INDEX_HTML = r"""
   </style>
 </head>
 <body>
-  <div class="topbar">
-    <label>Symbol <input id="symbol" value="MNTS" size="6"/></label>
-    <label>Day <input id="day" value="2026-01-05" size="10"/></label>
-    <label>Time (ET) <input id="ts" value="2026-01-05 09:30:00" size="24"/></label>
-    <label>Session
-      <select id="catalog">
-        <option value="">(scan sessions)</option>
-      </select>
-    </label>
-    <label>Speed
+  <div class="topbar" role="toolbar" aria-label="Replay controls">
+    <div class="sessPick">
+      <input id="catalog" placeholder="Search sessions…" autocomplete="off" spellcheck="false"
+             role="combobox" aria-expanded="false" aria-controls="catalogList" aria-label="Search sessions"
+             title="Type a symbol or date, then Enter to load"/>
+      <div id="catalogList" class="sessList" role="listbox" aria-label="Sessions"></div>
+    </div>
+    <label>Symbol <input id="symbol" value="MNTS" size="6" spellcheck="false"/></label>
+    <label>Date <input id="day" type="date" value="2026-01-05"/></label>
+    <label>Time (ET) <input id="tsTime" type="time" step="1" value="09:30:00"/></label>
+    <input id="ts" type="hidden" value="2026-01-05 09:30:00"/>
+    <button id="load" class="primary" title="Load this symbol at this date and time (Enter)">Load</button>
+    <span class="tbSep" aria-hidden="true"></span>
+    <div class="tbGroup" role="group" aria-label="Playback">
+      <button id="jump-back5" data-jump="-300" title="Back 5 minutes (Alt+Shift+Left)" aria-label="Back 5 minutes">−5m</button>
+      <button id="jump-back1" data-jump="-60" title="Back 1 minute (Alt+Left)" aria-label="Back 1 minute">−1m</button>
+      <button id="play" class="primary" title="Play / pause (Space)" aria-label="Play">▶ Play</button>
+      <button id="jump-fwd1" data-jump="60" title="Forward 1 minute (Alt+Right)" aria-label="Forward 1 minute">+1m</button>
+      <button id="jump-fwd5" data-jump="300" title="Forward 5 minutes (Alt+Shift+Right)" aria-label="Forward 5 minutes">+5m</button>
+    </div>
+    <label title="Replay speed ([ slower, ] faster)">Speed
       <select id="speed">
         <option value="0.5">0.5x</option>
         <option value="1" selected>1x</option>
         <option value="2">2x</option>
+        <option value="5">5x</option>
+        <option value="10">10x</option>
+        <option value="30">30x</option>
+        <option value="60">60x</option>
       </select>
     </label>
-    <button id="load" class="primary">Load</button>
-    <button id="play" class="primary">Play</button>
-    <button id="pause" class="danger">Pause</button>
+    <button id="skip-end" title="Jump to the last timestamp in the data">Skip to End</button>
+    <button id="next-setup" title="Jump to ~90s before the next setup detected by the newest bot run (N)">Next Setup</button>
+    <button id="blind-day" title="Load a random practice day with the ticker and date hidden">Blind Day</button>
     <div class="spacer"></div>
-    <div id="now" class="hint"></div>
-    <div id="status" class="hint"></div>
-    <div id="err" class="error"></div>
+    <div class="tbRight">
+      <div id="now" class="clock" aria-label="Replay time"></div>
+    </div>
+  </div>
+  <div class="timeline empty" id="timelineBar">
+    <span id="timelineStart">--:--:--</span>
+    <input type="range" id="timeline" min="0" max="0" step="1" value="0" disabled aria-label="Replay position"/>
+    <span id="timelineEnd">--:--:--</span>
+    <span id="timelineLbl"></span>
+    <div id="status" class="hint" role="status" aria-live="polite"></div>
+    <div id="err" class="error" role="alert" title="Click to dismiss"></div>
   </div>
 
   <div id="workspace"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
 
 <script>
 // Disk-backed configs (injected by backend). If null, we fall back to localStorage/defaults.
@@ -273,6 +391,7 @@ const DISK_LAYOUT = __DISK_LAYOUT__;
 const DISK_HOTKEYS = __DISK_HOTKEYS__;
 const DISK_COMMANDS = __DISK_COMMANDS__;
 const DISK_SETTINGS = __DISK_SETTINGS__;
+const APP_INFO = __APP_INFO__;
 
 // ---------------- Windowing (drag/resize/popout) ----------------
 
@@ -282,50 +401,90 @@ const POPOUT = QS.get('popout'); // l2 | tape | news | chart-<id> (any window id
 
 function $(id){ return document.getElementById(id); }
 
-// ---------------- Session catalog dropdown ----------------
-let catalogMap = new Map();
-async function initCatalogDropdown(){
-  const sel = $('catalog');
-  if (!sel) return;
-  sel.disabled = true;
-  sel.innerHTML = `<option value="">(scan sessions)</option>`;
-  catalogMap = new Map();
-  try {
-    const resp = await fetch(`/api/catalog`);
-    const data = await resp.json();
-    if (!resp.ok){
-      const detail = data?.detail || 'Failed to load catalog';
-      sel.innerHTML = `<option value="">(catalog error)</option>`;
-      setErr(String(detail));
-      sel.disabled = false;
-      return;
-    }
-    const items = Array.isArray(data?.items) ? data.items : [];
-    sel.innerHTML = `<option value="">Sessions…</option>`;
-    for (const it of items){
-      const sym = String(it.symbol || '').trim();
-      const day = String(it.day || '').trim();
-      const ts = String(it.start_et || '').trim();
-      const label = String(it.label || '').trim() || `${sym} ${day}`;
-      const id = `${sym}__${day}__${Number(it.start_ts_ns ?? 0)}`;
-      catalogMap.set(id, {symbol: sym, day, ts, label});
-      const opt = document.createElement('option');
-      opt.value = id;
-      opt.textContent = label;
-      sel.appendChild(opt);
-    }
-    sel.disabled = false;
-  } catch (e) {
-    sel.innerHTML = `<option value="">(catalog error)</option>`;
-    sel.disabled = false;
-    setErr(`Catalog error: ${e?.message ?? e}`);
-  }
+/** Splits "YYYY-MM-DD HH:MM[:SS]" (or "T"-separated) into {day, time:"HH:MM:SS"}; null if unparseable. */
+function _splitEtStamp(v){
+  const m = String(v || '').trim().match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (!m) return null;
+  const hh = String(m[2] ?? '0').padStart(2, '0');
+  return { day: m[1], time: `${hh}:${m[3] ?? '00'}:${m[4] ?? '00'}` };
+}
 
-  sel.addEventListener('change', async ()=>{
-    const id = sel.value;
-    if (!id) return;
-    const it = catalogMap.get(id);
+// The replay code reads and writes one "YYYY-MM-DD HH:MM:SS" string through the hidden #ts input.
+// Its value is derived from the Date and Time pickers, so the two can never disagree.
+(function bindTsField(){
+  const ts = $('ts'), day = $('day'), tm = $('tsTime');
+  if (!ts || !day || !tm) return;
+  Object.defineProperty(ts, 'value', {
+    configurable: true,
+    get(){
+      let t = tm.value || '00:00:00';
+      if (t.length === 5) t += ':00';
+      return `${day.value} ${t}`.trim();
+    },
+    set(v){
+      const p = _splitEtStamp(v);
+      if (p) { day.value = p.day; tm.value = p.time; }
+    },
+  });
+})();
+
+// ---------------- Session catalog (searchable picker) ----------------
+let catalogMap = new Map();
+let catalogSort = 'newest'; // newest | symbol
+
+/**
+ * Filters and orders catalog sessions for the picker. Every whitespace-separated term must match
+ * the symbol, day or label (case-insensitive), so "nct 09-22" narrows to one session.
+ */
+function _filterSessions(items, query, sort){
+  const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const out = (items || []).filter(it=>{
+    const hay = `${it.symbol} ${it.day} ${it.label}`.toLowerCase();
+    return terms.every(t=> hay.includes(t));
+  });
+  if (sort === 'symbol') {
+    out.sort((a,b)=> String(a.symbol).localeCompare(String(b.symbol)) || String(b.day).localeCompare(String(a.day)));
+  } else {
+    out.sort((a,b)=> String(b.day).localeCompare(String(a.day)) || String(a.ts).localeCompare(String(b.ts)));
+  }
+  return out;
+}
+
+async function initCatalogDropdown(){
+  const inp = $('catalog');
+  const list = $('catalogList');
+  if (!inp || !list) return;
+  inp.placeholder = 'Scanning sessions…';
+  catalogMap = new Map();
+  let shown = [];
+  let active = -1;
+
+  const open = (on)=>{
+    list.classList.toggle('open', !!on);
+    inp.setAttribute('aria-expanded', on ? 'true' : 'false');
+  };
+  const render = ()=>{
+    shown = _filterSessions(Array.from(catalogMap.values()), inp.value, catalogSort);
+    if (active >= shown.length) active = shown.length - 1;
+    const head = `<div class="sessHead">
+        <span>${shown.length} of ${catalogMap.size}</span><span style="flex:1"></span>
+        <span>Sort</span>
+        <button class="wbtn ${catalogSort==='newest'?'on':''}" data-sort="newest" type="button">Newest</button>
+        <button class="wbtn ${catalogSort==='symbol'?'on':''}" data-sort="symbol" type="button">Symbol</button>
+      </div>`;
+    const rows = shown.slice(0, 300).map((it, i)=>
+      `<div class="sessItem ${i===active?'active':''}" role="option" aria-selected="${i===active}" data-idx="${i}">
+        <span><b>${_escHtml(it.symbol)}</b> <span class="sessSub">${_escHtml(it.day)}</span></span>
+        <span class="sessSub">${_escHtml(String(it.ts).slice(11, 16))}</span>
+      </div>`).join('');
+    list.innerHTML = head + (rows || `<div class="sessEmpty">No sessions match “${_escHtml(inp.value)}”.</div>`);
+    list.querySelector('.sessItem.active')?.scrollIntoView?.({block: 'nearest'});
+  };
+  const choose = async (it)=>{
     if (!it) return;
+    open(false);
+    inp.value = '';
+    inp.blur();
     try {
       $('symbol').value = it.symbol;
       $('day').value = it.day;
@@ -334,7 +493,47 @@ async function initCatalogDropdown(){
     } catch (e) {
       setErr(`Failed to load session: ${e?.message ?? e}`);
     }
+  };
+
+  inp.addEventListener('focus', ()=>{ if (!inp.readOnly) { render(); open(true); } });
+  inp.addEventListener('input', ()=>{ active = 0; render(); open(true); });
+  inp.addEventListener('keydown', (e)=>{
+    if (e.key === 'ArrowDown') { active = Math.min(shown.length - 1, active + 1); render(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp') { active = Math.max(0, active - 1); render(); e.preventDefault(); }
+    else if (e.key === 'Enter') { choose(shown[Math.max(0, active)]); e.preventDefault(); }
+    else if (e.key === 'Escape') { open(false); inp.blur(); e.preventDefault(); }
   });
+  // mousedown (not click) so the choice lands before the input's blur closes the list.
+  list.addEventListener('mousedown', (e)=>{
+    const sortBtn = e.target.closest?.('[data-sort]');
+    if (sortBtn) { e.preventDefault(); catalogSort = sortBtn.getAttribute('data-sort'); render(); return; }
+    const row = e.target.closest?.('.sessItem[data-idx]');
+    if (row) { e.preventDefault(); choose(shown[Number(row.getAttribute('data-idx'))]); }
+  });
+  inp.addEventListener('blur', ()=> setTimeout(()=>open(false), 120));
+
+  try {
+    const resp = await fetch(`/api/catalog`);
+    const data = await resp.json();
+    if (!resp.ok){
+      inp.placeholder = 'Sessions (catalog error)';
+      setErr(String(data?.detail || 'Failed to load catalog'));
+      return;
+    }
+    const items = Array.isArray(data?.items) ? data.items : [];
+    for (const it of items){
+      const sym = String(it.symbol || '').trim();
+      const day = String(it.day || '').trim();
+      const ts = String(it.start_et || '').trim();
+      const label = String(it.label || '').trim() || `${sym} ${day}`;
+      const id = `${sym}__${day}__${Number(it.start_ts_ns ?? 0)}`;
+      catalogMap.set(id, {id, symbol: sym, day, ts, label});
+    }
+    inp.placeholder = `Search ${catalogMap.size} sessions…`;
+  } catch (e) {
+    inp.placeholder = 'Sessions (catalog error)';
+    setErr(`Catalog error: ${e?.message ?? e}`);
+  }
 }
 
 let zTop = 10;
@@ -363,8 +562,11 @@ function closeWindow(win){
       const ch = charts?.get?.(id);
       try { if (ch?.sse) { ch.sse.close(); ch.sse = null; } } catch {}
       try { ch?._ro?.disconnect?.(); } catch {}
+      // A redraw already queued for this chart would otherwise run against the removed instance.
+      try { if (ch?._redraw) { _cancelFrame(ch._redraw); ch._redraw = null; } } catch {}
       try { ch?.tv?.remove?.(); } catch {}
       try { ch?.macdTv?.remove?.(); } catch {}
+      if (ch) { ch.tv = null; ch.candleSeries = null; ch.macdTv = null; }
       try { charts?.delete?.(id); } catch {}
     } catch {}
     try { win.remove(); } catch { try { win.parentNode?.removeChild?.(win); } catch {} }
@@ -401,48 +603,35 @@ function makeWindow({id, title, x, y, w, h, bodyHtml}){
     win.dataset.defaultW = String(w);
     win.dataset.defaultH = String(h);
   } catch {}
+  const safeTitle = _escHtml(title);
+  win.setAttribute('role', 'dialog');
+  win.setAttribute('aria-label', String(title));
   win.innerHTML = `
-    <div class="wtitle">
-      <div class="wlabel">${title}</div>
+    <div class="wtitle" title="Drag to move · double-click to maximize">
+      <div class="wlabel">${safeTitle}</div>
       <div class="wbtns">
-        <button class="wbtn" data-act="pop">Pop out</button>
-        <button class="wbtn" data-act="close">×</button>
+        <button class="wbtn wicon" data-act="min" title="Minimize" aria-label="Minimize ${safeTitle}">–</button>
+        <button class="wbtn wicon" data-act="pop" title="Pop out into a new browser window" aria-label="Pop out ${safeTitle}">⧉</button>
+        <button class="wbtn wicon" data-act="close" title="Close" aria-label="Close ${safeTitle}">×</button>
       </div>
     </div>
     <div class="wbody">${bodyHtml}</div>
     <div class="wdragEdge wdragEdgeL" data-drag="edge"></div>
     <div class="wdragEdge wdragEdgeR" data-drag="edge"></div>
-    <div class="wresizer"></div>
+    <div class="wresizer" aria-hidden="true"></div>
   `;
   ws.appendChild(win);
-  function clampWinToWorkspace(){
-    try {
-      const wsW = ws?.clientWidth ?? 0;
-      const wsH = ws?.clientHeight ?? 0;
-      if (!Number.isFinite(wsW) || !Number.isFinite(wsH) || wsW <= 0 || wsH <= 0) return;
-      const winW = parseInt(win.style.width, 10) || win.offsetWidth || 0;
-      // Keep at least part of the window accessible so it can't be "lost". A window may hang off
-      // either side horizontally, but never above the top, where the title bar would be
-      // unreachable -- hence the asymmetry between minX and minY.
-      const minVisibleX = 80;   // px of window that must remain visible horizontally
-      const minVisibleY = 34;   // px (title bar) that must remain visible vertically
-      let x = parseInt(win.style.left, 10) || 0;
-      let y = parseInt(win.style.top, 10) || 0;
-      const minX = -(Math.max(0, winW - minVisibleX));
-      const maxX = wsW - minVisibleX;
-      const minY = 0;
-      const maxY = wsH - minVisibleY;
-      x = Math.min(maxX, Math.max(minX, x));
-      y = Math.min(maxY, Math.max(minY, y));
-      win.style.left = `${x}px`;
-      win.style.top = `${y}px`;
-    } catch {}
-  }
+  const clampWinToWorkspace = ()=> _clampWinLenient(win);
   // drag
   const bar = win.querySelector('.wtitle');
+  bar.addEventListener('dblclick', (e)=>{
+    if (e.target && e.target.closest('.wbtns')) return;
+    toggleMaximizeWindow(win);
+  });
   let dragging=false, sx=0, sy=0, ox=0, oy=0, dragPid=null;
   const startDrag = (e)=>{
     if (e.target && e.target.closest('.wbtns')) return;
+    if (e.button != null && e.button !== 0) return;
     dragging=true;
     bringToFront(win);
     dragPid = e.pointerId;
@@ -511,6 +700,7 @@ function makeWindow({id, title, x, y, w, h, bodyHtml}){
     btn.addEventListener('click', ()=>{
       const act = btn.getAttribute('data-act');
       if (act === 'close') { closeWindow(win); }
+      if (act === 'min') { toggleMinimizeWindow(win); }
       if (act === 'pop') {
         const url = new URL(location.href);
         url.searchParams.set('popout', id);
@@ -530,6 +720,262 @@ function makeWindow({id, title, x, y, w, h, bodyHtml}){
   return win;
 }
 
+// ---------------- Window geometry: keep on screen, tile, presets ----------------
+const WIN_MIN_W = 260;
+const WIN_MIN_H = 200;
+const WIN_TITLE_H = 34;
+
+/** Shrinks a rect to fit W x H and moves it fully inside. */
+function _fitRectToBounds(r, W, H){
+  const w = Math.max(Math.min(WIN_MIN_W, W), Math.min(Number(r.w) || WIN_MIN_W, W));
+  const h = Math.max(Math.min(WIN_MIN_H, H), Math.min(Number(r.h) || WIN_MIN_H, H));
+  const x = Math.min(Math.max(0, Number(r.x) || 0), Math.max(0, W - w));
+  const y = Math.min(Math.max(0, Number(r.y) || 0), Math.max(0, H - h));
+  return { x, y, w, h };
+}
+
+/** True when any part of the rect is outside W x H (so some of its controls can't be reached). */
+function _rectOutside(r, W, H){
+  const x = Number(r.x) || 0, y = Number(r.y) || 0, w = Number(r.w) || 0, h = Number(r.h) || 0;
+  return x < 0 || y < 0 || x + w > W || y + h > H;
+}
+
+/** n rects filling region {x,y,w,h} in a near-square grid; the last row stretches to fill. */
+function _tileRects(n, region, gap = 6){
+  const out = [];
+  if (!(n > 0)) return out;
+  const { x: rx = 0, y: ry = 0, w: W, h: H } = region;
+  const cols = Math.max(1, Math.min(n, Math.round(Math.sqrt(n * (W / Math.max(1, H)) / 1.4)) || 1));
+  const rows = Math.ceil(n / cols);
+  const cellH = (H - gap * (rows - 1)) / rows;
+  for (let r = 0; r < rows; r++){
+    const inRow = Math.min(cols, n - r * cols);
+    const cellW = (W - gap * (inRow - 1)) / inRow;
+    for (let c = 0; c < inRow; c++){
+      out.push({
+        x: Math.round(rx + c * (cellW + gap)),
+        y: Math.round(ry + r * (cellH + gap)),
+        w: Math.floor(cellW),
+        h: Math.floor(cellH),
+      });
+    }
+  }
+  return out;
+}
+
+const LAYOUT_PRESETS = {
+  trading: { label: 'Trading', windows: ['l2', 'tape', 'entry', 'positions', 'orders'] },
+  review: { label: 'Review', windows: ['bot', 'history'] },
+};
+
+/** Window rects for a preset laid out in W x H: {windows: {id: rect}, charts: [rect...]}. */
+function _presetRects(name, W, H, chartCount){
+  const g = 6;
+  const n = Math.max(1, chartCount);
+  if (name === 'review') {
+    const cw = Math.round(W * 0.6);
+    const rw = W - cw - g;
+    const bh = Math.round(H * 0.6);
+    return {
+      windows: {
+        bot: { x: cw + g, y: 0, w: rw, h: bh },
+        history: { x: cw + g, y: bh + g, w: rw, h: H - bh - g },
+      },
+      charts: _tileRects(n, { x: 0, y: 0, w: cw, h: H }, g),
+    };
+  }
+  const lw = Math.round(W * 0.24);
+  const rw = Math.round(W * 0.24);
+  const mw = W - lw - rw - 2 * g;
+  const l2h = Math.round(H * 0.45);
+  const eh = Math.round(H * 0.42);
+  const ph = Math.round((H - eh - 2 * g) / 2);
+  const rx = lw + g + mw + g;
+  return {
+    windows: {
+      l2: { x: 0, y: 0, w: lw, h: l2h },
+      tape: { x: 0, y: l2h + g, w: lw, h: H - l2h - g },
+      entry: { x: rx, y: 0, w: rw, h: eh },
+      positions: { x: rx, y: eh + g, w: rw, h: ph },
+      orders: { x: rx, y: eh + g + ph + g, w: rw, h: H - (eh + g + ph + g) },
+    },
+    charts: _tileRects(n, { x: lw + g, y: 0, w: mw, h: H }, g),
+  };
+}
+
+function _wsSize(){
+  const ws = $('workspace');
+  return { W: ws?.clientWidth ?? 0, H: ws?.clientHeight ?? 0 };
+}
+function _winRect(win){
+  return {
+    x: parseInt(win.style.left, 10) || 0,
+    y: parseInt(win.style.top, 10) || 0,
+    w: parseInt(win.style.width, 10) || win.offsetWidth || WIN_MIN_W,
+    h: parseInt(win.style.height, 10) || win.offsetHeight || WIN_MIN_H,
+  };
+}
+function _setWinRect(win, r){
+  win.style.left = `${Math.round(r.x)}px`;
+  win.style.top = `${Math.round(r.y)}px`;
+  win.style.width = `${Math.round(r.w)}px`;
+  win.style.height = `${Math.round(r.h)}px`;
+  _afterWinResize(win);
+}
+function _afterWinResize(win){
+  try {
+    const ch = charts?.get?.(win.id);
+    if (ch) requestAnimationFrame(()=>{ try { tvResize(ch); } catch {} });
+  } catch {}
+}
+function _winVisible(win){
+  return win && win.style.display !== 'none' && win.dataset.closed !== '1';
+}
+
+/** Drag-time clamp: part of the window may hang off the sides, but the title bar stays reachable. */
+function _clampWinLenient(win){
+  const { W, H } = _wsSize();
+  if (!(W > 0 && H > 0)) return;
+  const r = _winRect(win);
+  const x = Math.min(W - 80, Math.max(-(Math.max(0, r.w - 80)), r.x));
+  const y = Math.min(H - WIN_TITLE_H, Math.max(0, r.y));
+  win.style.left = `${x}px`;
+  win.style.top = `${y}px`;
+}
+
+/**
+ * Moves every window fully into the workspace (shrinking only ones larger than it). Runs on load
+ * and on browser resize; dragging uses the looser _clampWinLenient. Returns how many moved.
+ */
+function ensureWindowsOnScreen(){
+  if (POPOUT) return 0;
+  const { W, H } = _wsSize();
+  if (!(W > 0 && H > 0)) return 0;
+  let moved = 0;
+  document.querySelectorAll('.win').forEach(win=>{
+    if (!_winVisible(win) || win.classList.contains('wmax')) return;
+    const r = _winRect(win);
+    if (_rectOutside(r, W, H)) {
+      _setWinRect(win, _fitRectToBounds(r, W, H));
+      moved++;
+    }
+  });
+  return moved;
+}
+
+function toggleMinimizeWindow(win){
+  if (!win) return;
+  if (win.classList.contains('wmax')) toggleMaximizeWindow(win);
+  const on = !win.classList.contains('wmin');
+  win.classList.toggle('wmin', on);
+  const b = win.querySelector('[data-act="min"]');
+  if (b) { b.textContent = on ? '▢' : '–'; b.title = on ? 'Restore' : 'Minimize'; }
+  if (!on) _afterWinResize(win);
+  try { scheduleLayoutSave(); } catch {}
+}
+
+function toggleMaximizeWindow(win){
+  if (!win) return;
+  if (win.classList.contains('wmax')) {
+    win.classList.remove('wmax');
+    try { _setWinRect(win, JSON.parse(win.dataset.restoreRect || 'null') || _winRect(win)); } catch {}
+    delete win.dataset.restoreRect;
+  } else {
+    if (win.classList.contains('wmin')) toggleMinimizeWindow(win);
+    win.dataset.restoreRect = JSON.stringify(_winRect(win));
+    const { W, H } = _wsSize();
+    win.classList.add('wmax');
+    _setWinRect(win, { x: 0, y: 0, w: W, h: H });
+    bringToFront(win);
+  }
+  try { scheduleLayoutSave(); } catch {}
+}
+
+function _showWin(win){
+  try { delete win.dataset.closed; } catch {}
+  win.style.display = 'block';
+  win.classList.remove('wmin', 'wmax');
+  const b = win.querySelector('[data-act="min"]');
+  if (b) { b.textContent = '–'; b.title = 'Minimize'; }
+}
+
+/** Tiles every visible window into a grid, keeping their current reading order. */
+function tileWindows(){
+  const { W, H } = _wsSize();
+  const wins = Array.from(document.querySelectorAll('.win')).filter(_winVisible);
+  wins.forEach(w=> w.classList.remove('wmin', 'wmax'));
+  wins.sort((a,b)=>{ const ra=_winRect(a), rb=_winRect(b); return (ra.y - rb.y) || (ra.x - rb.x); });
+  const rects = _tileRects(wins.length, { x: 0, y: 0, w: W, h: H });
+  wins.forEach((w, i)=> _setWinRect(w, rects[i]));
+  try { scheduleLayoutSave(); } catch {}
+  setStatus(`Tiled ${wins.length} windows`);
+}
+
+function _removeAllCharts(){
+  for (const ch of Array.from(charts.values())) closeWindow(ch.win);
+}
+
+async function _createChartsWithRects(tfs, rects){
+  const made = [];
+  tfs.forEach((tf, i)=>{
+    const ch = createChartWindow(tf);
+    if (rects[i]) _setWinRect(ch.win, rects[i]);
+    tvResize(ch);
+    made.push(ch);
+  });
+  if (loadedStartNs != null) await Promise.all(made.map(ch=> loadChartSnapshot(ch).catch(()=>{})));
+  if (!isPaused) { try { restartUnifiedStream(); } catch {} }
+  return made;
+}
+
+/** Shows only the preset's windows (plus charts) and arranges them to fill the workspace. */
+async function applyLayoutPreset(name){
+  const p = LAYOUT_PRESETS[name];
+  if (!p) return;
+  const { W, H } = _wsSize();
+  document.querySelectorAll('.win').forEach(win=>{
+    if (String(win.id).startsWith('chart-')) return;
+    if (p.windows.includes(win.id)) _showWin(win);
+    else if (_winVisible(win)) closeWindow(win);
+  });
+  let chs = Array.from(charts.values());
+  if (!chs.length) {
+    await _createChartsWithRects(['1m', '10s'], _presetRects(name, W, H, 2).charts);
+    chs = Array.from(charts.values());
+  }
+  const rects = _presetRects(name, W, H, chs.length);
+  for (const [id, r] of Object.entries(rects.windows)) {
+    const win = $(id);
+    if (win) { _setWinRect(win, r); bringToFront(win); }
+  }
+  chs.forEach((ch, i)=>{ _showWin(ch.win); if (rects.charts[i]) _setWinRect(ch.win, rects.charts[i]); });
+  try { scheduleLayoutSave(); } catch {}
+  setStatus(`Layout: ${p.label}`);
+}
+
+/** Back to the built-in window positions and the default 5m / 1m / 10s charts, fitted to this screen. */
+async function resetLayout(){
+  document.querySelectorAll('.win').forEach(win=>{
+    if (String(win.id).startsWith('chart-')) return;
+    _showWin(win);
+    _setWinRect(win, {
+      x: Number(win.dataset.defaultX), y: Number(win.dataset.defaultY),
+      w: Number(win.dataset.defaultW), h: Number(win.dataset.defaultH),
+    });
+  });
+  _removeAllCharts();
+  await _createChartsWithRects(DEFAULT_CHART_LAYOUT.map(c=>c.tf), DEFAULT_CHART_LAYOUT);
+  ensureWindowsOnScreen();
+  try { scheduleLayoutSave(); } catch {}
+  setStatus('Layout reset to defaults');
+}
+
+const DEFAULT_CHART_LAYOUT = [
+  { tf: '5m', x: 12, y: 548, w: 460, h: 520 },
+  { tf: '1m', x: 484, y: 548, w: 460, h: 520 },
+  { tf: '10s', x: 956, y: 548, w: 460, h: 520 },
+];
+
 // Add CSS for windowing
 const style = document.createElement('style');
 style.textContent = `
@@ -539,7 +985,24 @@ style.textContent = `
   .wlabel { color: var(--muted); font-size: 12px; font-weight: 700; }
   .wbtns { display: flex; gap: 6px; }
   .wbtn { padding: 4px 8px; border-radius: 8px; background: #0f1723; border: 1px solid var(--grid); color: var(--fg); font-size: 12px; cursor: pointer; }
-  .wbody { height: calc(100% - 34px); padding: 10px 12px; overflow: auto; }
+  .wbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .wbtn.primary { background: #14304f; border-color: #2f5a8a; }
+  .wbtns .wicon { width: 24px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 1; color: var(--muted); }
+  .wbtns .wicon:hover { color: var(--fg); background: #16233a; }
+  .wbtns .wicon[data-act="close"]:hover { background: #3a1820; border-color: #7f2a3a; }
+  .wbody { height: calc(100% - 34px); padding: 10px 12px; overflow: auto; box-sizing: border-box; }
+  .win.wmin { height: 34px !important; }
+  .win.wmin .wbody, .win.wmin .wresizer, .win.wmin .wdragEdge { display: none !important; }
+  .win.wmax .wresizer { display: none; }
+  .wlabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Window picker popover (Windows button) */
+  .popPanel { position: fixed; right: 14px; top: 58px; z-index: 99999; display: none; width: 340px; padding: 10px;
+              border: 1px solid var(--grid); border-radius: 12px; background: rgba(15,23,35,0.97); box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
+  .popPanel.open { display: block; }
+  .popHead { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .popTitle { color: var(--muted); font-weight: 800; font-size: 12px; }
+  .popBtns { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
   /* Chart-only drag handles on the side edges (prevents losing the chart if title bar goes off-screen). */
   .wdragEdge { position: absolute; top: 34px; bottom: 16px; width: 12px; z-index: 40; display: none; background: transparent; }
   .wdragEdgeL { left: 0; cursor: grab; }
@@ -588,6 +1051,11 @@ style.textContent = `
   .entrySmallBtns { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
   .entrySmallBtns .wbtn { padding: 4px 8px; }
   .entryHint { color: var(--muted); font-size: 12px; }
+  .entryPreview { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; color:var(--muted); font-variant-numeric: tabular-nums; }
+  .entryPreview b { color: var(--fg); font-weight: 800; }
+  .entryPreview .over { color: #ff6b6b; }
+  .entryMsg { min-height: 16px; font-size: 12px; color: #ff6b6b; }
+  .entryMsg.ok { color: var(--muted); }
   .entryDisabled { opacity: 0.55; pointer-events: none; }
 
   /* Positions / Portfolio */
@@ -602,6 +1070,8 @@ style.textContent = `
   .posTable th, .posTable td { font-size: 12px; padding: 6px 8px; border-bottom: 1px solid rgba(34,48,69,0.55); white-space: nowrap; }
   .posTable th { color: var(--muted); font-weight: 800; text-align:left; position: sticky; top: 0; background: rgba(15,23,35,0.95); }
   .posEmpty { color: var(--muted); font-size: 12px; padding: 10px 0; }
+  tr.botRow { cursor: pointer; }
+  tr.botRow:hover { background: rgba(51,161,255,0.12); }
   .posUp { color: rgba(37,211,102,0.95); font-weight: 800; }
   .posDn { color: rgba(255,77,77,0.95); font-weight: 800; }
 
@@ -632,7 +1102,9 @@ style.textContent = `
   .hkModal .small { margin-top:10px; color: var(--muted); font-size: 12px; }
 
   /* Commands (DAS-like scripting) */
-  .cmdWrap { display:grid; grid-template-columns: 280px 1fr; gap: 10px; height: 100%; min-height: 0; }
+  .cmdWrap { display:grid; grid-template-columns: minmax(150px, 34%) minmax(0, 1fr); gap: 10px; height: 100%; min-height: 0; }
+  .cmdNameLbl { display:flex; gap:6px; align-items:center; flex: 1 1 auto; min-width: 0; }
+  .cmdNameLbl input { flex: 1 1 auto; min-width: 0; background:#0f1723; border:1px solid var(--grid); color:var(--fg); padding:5px 8px; border-radius:8px; }
   .cmdLeft { display:flex; flex-direction:column; gap:10px; min-height:0; }
   .cmdRight { display:flex; flex-direction:column; gap:10px; min-height:0; overflow:auto; padding-bottom: 6px; }
   .cmdList { flex:1 1 auto; min-height:0; overflow:auto; border:1px solid rgba(34,48,69,0.55); border-radius:10px; }
@@ -643,7 +1115,7 @@ style.textContent = `
   .cmdSub { color: var(--muted); font-size: 12px; margin-top: 2px; }
   .cmdRow { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   .cmdTa {
-    flex: 0 0 220px; height: 220px; min-height: 220px; width: 100%; resize: vertical;
+    flex: 1 1 auto; height: auto; min-height: 120px; width: 100%; box-sizing: border-box; resize: vertical;
     background: #0f1723; border: 1px solid var(--grid); color: var(--fg);
     padding: 10px; border-radius: 10px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
@@ -706,6 +1178,14 @@ const SIM_SETTINGS_DEFAULTS = {
   secFeeRate: 0.0000278,      // SEC Section 31 fee on sale principal
   tafPerShare: 0.000166,      // FINRA Trading Activity Fee per share sold
   tafMaxPerOrder: 8.30,       // TAF cap per order
+  // Risk rails: once realized P&L for the sitting hits -maxDailyLoss, only orders that REDUCE
+  // an existing position are accepted. Real accounts lock out; the sim should too.
+  maxDailyLossEnabled: false,
+  maxDailyLoss: 100,
+  // Chart-reading drill: mask dollar P&L in Positions/History while a position is worked.
+  hidePnl: false,
+  // Short tone on every fill (the toast shows regardless).
+  fillSound: false,
 };
 let simSettings = null;
 
@@ -724,11 +1204,51 @@ function _normalizeSimSettings(obj){
   const slip = Number(obj.slippageTicks);
   out.slippageTicks = (Number.isFinite(slip) && slip >= 0) ? slip : out.slippageTicks;
   out.feesEnabled = (obj.feesEnabled == null) ? out.feesEnabled : !!obj.feesEnabled;
-  for (const k of ['commissionPerShare','minCommission','secFeeRate','tafPerShare','tafMaxPerOrder']){
+  for (const k of ['commissionPerShare','minCommission','secFeeRate','tafPerShare','tafMaxPerOrder','maxDailyLoss']){
     const v = Number(obj[k]);
     if (Number.isFinite(v) && v >= 0) out[k] = v;
   }
+  out.maxDailyLossEnabled = (obj.maxDailyLossEnabled == null) ? out.maxDailyLossEnabled : !!obj.maxDailyLossEnabled;
+  out.hidePnl = (obj.hidePnl == null) ? out.hidePnl : !!obj.hidePnl;
+  out.fillSound = (obj.fillSound == null) ? out.fillSound : !!obj.fillSound;
   return out;
+}
+
+function _hidePnl(){
+  if (!simSettings) simSettings = loadSimSettings();
+  return !!simSettings.hidePnl;
+}
+
+/** Total realized P&L (net of fees) across every symbol this sitting. */
+function _dayRealizedTotal(){
+  let tot = 0;
+  for (const p of positions.values()){
+    const r = Number(p?.realized);
+    if (Number.isFinite(r)) tot += r;
+  }
+  return tot;
+}
+
+/**
+ * Daily max-loss lockout. Returns a rejection reason, or null if the order may proceed.
+ *
+ * Once realized P&L breaches the cap, only orders that REDUCE an existing position pass: you can
+ * always get flat, but you cannot add risk. Checked at placement (resting orders placed before the
+ * breach still fill; a broker lockout behaves the same way).
+ */
+function _dailyLossLockout(symbol, side, qty){
+  if (!simSettings) simSettings = loadSimSettings();
+  if (!simSettings.maxDailyLossEnabled) return null;
+  const cap = Number(simSettings.maxDailyLoss);
+  if (!Number.isFinite(cap) || cap <= 0) return null;
+  const realized = _dayRealizedTotal();
+  if (realized > -cap) return null;
+  const pos = positions.get(String(symbol || '').toUpperCase());
+  const sh = Number(pos?.shares ?? 0);
+  const q = Math.floor(Number(qty));
+  const reduces = (String(side).toUpperCase() === 'BUY') ? (sh < 0 && q <= -sh) : (sh > 0 && q <= sh);
+  if (reduces) return null;
+  return `daily max loss hit (realized ${realized.toFixed(2)} <= -${cap.toFixed(0)}); only closing orders allowed`;
 }
 
 function _feesEnabled(){
@@ -992,15 +1512,56 @@ function _wouldExceedBuyingPowerOnBuy({ symbol, qty, type, limitPx, stopPx, excl
 // `currentBook` only as each book event is reached makes each fill see the book of its own moment.
 let _pendingEvents = [];     // ordered: {k:'b'|'t', m}
 let _pendingMaxTs = null;
-let _replayFlushRaf = null;
-let _replayFlushTimer = null;
+let _replayFlush = null;     // frame handle from _requestFrame, or null when nothing is scheduled
 const MAX_TAPE_RENDER_PER_FRAME = 120; // render cap; prevents DOM blowups during intense bursts
 const MAX_EVENTS_PROCESS_PER_FRAME = 2000; // processing cap; prevents long JS tasks during bursts
+// When frames are starved nothing paints, so a long JS task has no visible cost -- and a hidden
+// tab's timers are clamped to roughly one wake per second, so each wake has to be able to clear a
+// full second of stream at any speed or the queue falls behind for good.
+const MAX_EVENTS_PROCESS_PER_FLUSH_STARVED = 20000;
 // Hard ceiling on the queue. requestAnimationFrame does not fire in a background tab while the SSE
 // stream keeps delivering, so without a cap the queue grew without bound and, on refocus, replayed
 // a multi-minute backlog against stale state.
 const MAX_PENDING_EVENTS = 20000;
 let _droppedEvents = 0;
+
+// ---- frame scheduling with a timer backstop ----
+//
+// Every per-frame job in this page (replay flush, chart redraws, trading tables) used to hang off a
+// bare requestAnimationFrame. rAF stops firing whenever the browser decides the page is not worth
+// painting: a background tab, a minimised or fully occluded window, a webview scrolled off screen.
+// `document.hidden` is NOT a reliable signal for that -- an occluded window can report "visible"
+// while its frames are frozen -- so gating a fallback on it left the same hole. Meanwhile the SSE
+// stream keeps delivering and candle messages keep advancing the clock, so the time moved on while
+// the book, tape, fills and chart all sat still, and on refocus everything lurched forward at once.
+//
+// Arm both a rAF and a timer; whichever fires first runs the job and cancels the other. On a healthy
+// visible page the rAF wins every time and the timer is cleared for the price of one setTimeout.
+// When frames are starved the timer keeps the job running (the browser may throttle it to ~1 Hz in
+// a hidden tab, which is fine). The callback is told which path fired so it can size its work:
+// with no frame to protect, a starved flush may process a much bigger batch.
+const FRAME_FALLBACK_MS = 250;
+
+function _requestFrame(cb){
+  const h = { raf: 0, timer: 0, done: false };
+  const run = (starved)=>{
+    if (h.done) return;
+    h.done = true;
+    if (h.raf) { try { cancelAnimationFrame(h.raf); } catch {} h.raf = 0; }
+    if (h.timer) { try { clearTimeout(h.timer); } catch {} h.timer = 0; }
+    cb(starved);
+  };
+  h.raf = requestAnimationFrame(()=>{ h.raf = 0; run(false); });
+  h.timer = setTimeout(()=>{ h.timer = 0; run(true); }, FRAME_FALLBACK_MS);
+  return h;
+}
+
+function _cancelFrame(h){
+  if (!h) return;
+  h.done = true;
+  if (h.raf) { try { cancelAnimationFrame(h.raf); } catch {} h.raf = 0; }
+  if (h.timer) { try { clearTimeout(h.timer); } catch {} h.timer = 0; }
+}
 
 function _enqueueReplayEvent(kind, m){
   if (_pendingEvents.length >= MAX_PENDING_EVENTS) {
@@ -1008,7 +1569,7 @@ function _enqueueReplayEvent(kind, m){
     _pendingEvents.shift();
     _droppedEvents++;
     if (_droppedEvents % 1000 === 1) {
-      try { setStatus(`Falling behind: dropped ${_droppedEvents} events (tab backgrounded or speed too high)`); } catch {}
+      try { setStatus(`Falling behind: dropped ${_droppedEvents} events (speed too high for this tab)`); } catch {}
     }
   }
   _pendingEvents.push({k: kind, m});
@@ -1018,16 +1579,11 @@ function _enqueueReplayEvent(kind, m){
 }
 
 function _scheduleReplayFlush(){
-  if (_replayFlushRaf != null || _replayFlushTimer != null) return;
-  // In a hidden tab rAF never fires; fall back to a timer so the queue keeps draining.
-  if (typeof document !== 'undefined' && document.hidden) {
-    _replayFlushTimer = setTimeout(()=>{ _replayFlushTimer = null; _flushReplay(); }, 100);
-    return;
-  }
-  _replayFlushRaf = requestAnimationFrame(()=>{ _replayFlushRaf = null; _flushReplay(); });
+  if (_replayFlush) return;
+  _replayFlush = _requestFrame((starved)=>{ _replayFlush = null; _flushReplay(starved); });
 }
 
-function _flushReplay(){
+function _flushReplay(starved = false){
   const events = _pendingEvents;
   const maxTs = _pendingMaxTs;
   _pendingEvents = [];
@@ -1035,9 +1591,10 @@ function _flushReplay(){
 
   let remainder = [];
   let proc = events;
-  if (events.length > MAX_EVENTS_PROCESS_PER_FRAME) {
-    proc = events.slice(0, MAX_EVENTS_PROCESS_PER_FRAME);
-    remainder = events.slice(MAX_EVENTS_PROCESS_PER_FRAME);
+  const cap = starved ? MAX_EVENTS_PROCESS_PER_FLUSH_STARVED : MAX_EVENTS_PROCESS_PER_FRAME;
+  if (events.length > cap) {
+    proc = events.slice(0, cap);
+    remainder = events.slice(cap);
   }
 
   const renderedTrades = [];
@@ -1102,11 +1659,11 @@ function _flushReplay(){
 // Coalesce the three trading tables into one render per frame. _recordFill used to rebuild all
 // three (each an innerHTML rebuild of the whole dataset) on every fill, so one market order
 // sweeping ten levels triggered thirty full rebuilds -- on the hot path during bursts.
-let _tradingRenderRaf = null;
+let _tradingRenderFrame = null;
 function _scheduleTradingRender(){
-  if (_tradingRenderRaf != null) return;
-  _tradingRenderRaf = requestAnimationFrame(()=>{
-    _tradingRenderRaf = null;
+  if (_tradingRenderFrame) return;
+  _tradingRenderFrame = _requestFrame(()=>{
+    _tradingRenderFrame = null;
     try { renderPositions(); } catch {}
     try { renderHistory(); } catch {}
     try { renderOpenOrders(); } catch {}
@@ -1169,7 +1726,7 @@ function updatePlayhead(ns){
     const sec = Math.floor(playheadNs / 1e9);
     if (updatePlayhead._lastSec == null || sec !== updatePlayhead._lastSec) {
       updatePlayhead._lastSec = sec;
-      setNow(`Now: ${nsToEt(playheadNs)} ET`);
+      setNow(playheadNs);
     }
     // Allow buffered candle updates (e.g., higher TF) to become visible only once complete.
     for (const ch of charts?.values?.() ?? []) {
@@ -1230,7 +1787,9 @@ async function loadNews(){
     if (!resp.ok) { if (list) list.innerHTML = _newsEmpty('News error: ' + _escHtml(data?.detail ?? 'failed')); return; }
     newsItems = Array.isArray(data?.items) ? data.items : [];
     newsRevealIdx = 0;
-    if (!newsItems.length) {
+    if (data?.blind) {
+      if (list) list.innerHTML = _newsEmpty('News is hidden during blind sessions (headlines name the company).');
+    } else if (!newsItems.length) {
       if (list) list.innerHTML = _newsEmpty(`No news on file for ${_escHtml(sym)} (${_escHtml(day)}).<br>Run <code>Data/download_news.py</code> to add headlines.`);
     } else {
       if (list) list.innerHTML = '';
@@ -1302,9 +1861,91 @@ function resetTapeMonotonic(tsNs){
   lastTapeTsSeen = tsNs == null ? null : Number(tsNs);
 }
 
-function setErr(msg){ $('err').textContent = msg || ''; }
-function setStatus(msg){ $('status').textContent = msg || ''; }
-function setNow(msg){ $('now').textContent = msg || ''; }
+let _lastErrToast = { msg: '', at: 0 };
+function setErr(msg){
+  const el = $('err');
+  const m = String(msg || '');
+  if (el) { el.textContent = m; el.title = m ? `${m}\n(click to dismiss)` : ''; }
+  // Repeats of the same error (e.g. a hotkey held down) get one toast, not a stack.
+  if (m && (m !== _lastErrToast.msg || Date.now() - _lastErrToast.at > 3000)) {
+    _lastErrToast = { msg: m, at: Date.now() };
+    showToast(m, { kind: 'error', ttl: 6000 });
+  }
+}
+function setStatus(msg){
+  const el = $('status');
+  if (el) { el.textContent = msg || ''; el.title = msg || ''; }
+}
+/** Renders the replay clock from a playhead in ns (null clears it). */
+function setNow(ns){
+  const el = $('now');
+  if (!el) return;
+  if (ns == null || !Number.isFinite(Number(ns))) { el.innerHTML = ''; return; }
+  const s = nsToEt(Number(ns));
+  el.innerHTML = `<span class="clockT">${_escHtml(s.slice(11))}</span><span class="clockD">${_escHtml(s.slice(0, 10))} ET</span>`;
+  try { _syncTimeline(Number(ns)); } catch {}
+}
+
+// ---------------- Toasts ----------------
+const _toastByKey = new Map();
+/**
+ * Shows a transient notification. Toasts sharing a `key` update in place (one per order as its
+ * partial fills arrive) instead of stacking up.
+ */
+function showToast(text, { kind = 'info', sub = '', ttl = 4000, key = null } = {}){
+  const host = $('toasts');
+  if (!host) return null;
+  let el = key ? _toastByKey.get(key) : null;
+  if (!el || !el.isConnected) {
+    el = document.createElement('div');
+    el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    el.addEventListener('click', ()=>{ el.remove(); if (key) _toastByKey.delete(key); });
+    host.appendChild(el);
+    if (key) _toastByKey.set(key, el);
+    while (host.childElementCount > 6) host.firstElementChild?.remove();
+  }
+  el.className = `toast ${kind}`;
+  el.innerHTML = `<div>${_escHtml(text)}</div>${sub ? `<div class="toastSub">${_escHtml(sub)}</div>` : ''}`;
+  clearTimeout(el._t);
+  el._t = setTimeout(()=>{ el.remove(); if (key) _toastByKey.delete(key); }, ttl);
+  return el;
+}
+
+let _audioCtx = null;
+/** Short tone on fills: higher for buys, lower for sells. */
+function _fillBeep(side){
+  try {
+    if (!simSettings) simSettings = loadSimSettings();
+    if (!simSettings.fillSound) return;
+    _audioCtx = _audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = _audioCtx.createOscillator();
+    const g = _audioCtx.createGain();
+    o.frequency.value = (side === 'SELL') ? 520 : 880;
+    g.gain.setValueAtTime(0.08, _audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, _audioCtx.currentTime + 0.15);
+    o.connect(g).connect(_audioCtx.destination);
+    o.start();
+    o.stop(_audioCtx.currentTime + 0.16);
+  } catch {}
+}
+
+/** Toast (and optional beep) for a fill, coalesced per order so partials update one toast. */
+function _notifyFill(order, fill){
+  const side = String(order.side || '').toUpperCase();
+  const done = Number(order.filledQty || 0);
+  const tot = Number(order.qty || 0);
+  const oFills = fills.filter(f=> f.orderId === order.id);
+  const q = oFills.reduce((a,f)=> a + Number(f.qty || 0), 0);
+  const avg = q ? oFills.reduce((a,f)=> a + Number(f.qty) * Number(f.price), 0) / q : Number(fill.price);
+  const full = done >= tot;
+  const msg = `${full ? 'Filled' : 'Partial'} ${side} ${full ? tot : `${done}/${tot}`} ${order.symbol} @ ${avg.toFixed(4)}`;
+  setStatus(msg);
+  showToast(
+    msg,
+    { kind: side === 'SELL' ? 'sell' : 'buy', key: `fill-${order.id}`, sub: `${order.id} · ${_effectiveType(order)}`, ttl: full ? 4000 : 6000 },
+  );
+  _fillBeep(side);
+}
 
 // Hard-fail visibility: surface any JS errors into the UI instead of failing silently.
 window.addEventListener('error', (ev)=>{
@@ -1580,12 +2221,17 @@ function classifyTrade(price){
   return 'mid';
 }
 
+const TAPE_MIN_KEY = 'sim-tape-min-size-v1';
+let tapeMinSize = (()=>{ try { return Math.max(0, Number(localStorage.getItem(TAPE_MIN_KEY)) || 0); } catch { return 0; } })();
+
 function appendTape(tr){
   const tape = $('tapeList');
   if (!tape) return;
+  if (tapeMinSize > 0 && Number(tr?.size) < tapeMinSize) return;
   const line = document.createElement('div');
   const cls = classifyTrade(tr.price);
   line.className = 'tline ' + (cls === 'ask' ? 't-ask' : cls === 'bid' ? 't-bid' : 't-mid');
+  line.dataset.size = String(tr.size);
   line.innerHTML = `
     <div class="ts">${nsToEtHms(tr.ts_event)}</div>
     <div>${fmtPx(tr.price)}</div>
@@ -1604,9 +2250,11 @@ function appendTapeBatch(trades){
   for (let i=0; i<trades.length; i++){
     const tr = trades[i];
     if (!tr) continue;
+    if (tapeMinSize > 0 && Number(tr.size) < tapeMinSize) continue;
     const line = document.createElement('div');
     const cls = classifyTrade(tr.price);
     line.className = 'tline ' + (cls === 'ask' ? 't-ask' : cls === 'bid' ? 't-bid' : 't-mid');
+    line.dataset.size = String(tr.size);
     line.innerHTML = `
       <div class="ts">${nsToEtHms(tr.ts_event)}</div>
       <div>${fmtPx(tr.price)}</div>
@@ -1636,18 +2284,51 @@ function _tvSecFromNs(ns){
   return Math.floor(v / 1e9);
 }
 
+/**
+ * The bars a chart may render, in time order.
+ *
+ * Every series on a chart (candles, volume, EMA/SMA/VWAP) must be built from THIS list. They share
+ * one time scale, so any series carrying a timestamp the candlestick series lacks forces a
+ * whitespace point into the candlestick series, and Lightweight Charts then throws "Value is null"
+ * from its paint pass when the bar colorer dereferences that hole. Filtering each series on its own
+ * notion of validity is what let them drift apart.
+ */
+function _tvRenderableBars(chart){
+  return (chart?.candles || []).filter(c => _tvCandleFromInternal(c) != null);
+}
+
+/** A finite number, rejecting the values Number() would silently coerce to 0 (null, '', false). */
+function _tvNum(v){
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function _tvCandleFromInternal(c){
   // Lightweight Charts expects {time: unixSeconds, open, high, low, close}
+  if (!c) return null;
   const time = _tvSecFromNs(c.t);
-  const open = Number(c.o), high = Number(c.h), low = Number(c.l), close = Number(c.c);
-  if (!Number.isFinite(time) || !Number.isFinite(open) || !Number.isFinite(high) || !Number.isFinite(low) || !Number.isFinite(close)) return null;
+  // Coercing with Number() alone turned a null price into 0, so a bar with a missing close was
+  // drawn as a candle collapsing to $0.00 instead of being skipped.
+  const open = _tvNum(c.o), high = _tvNum(c.h), low = _tvNum(c.l), close = _tvNum(c.c);
+  if (!Number.isFinite(time) || open == null || high == null || low == null || close == null) return null;
   return { time, open, high, low, close };
 }
 
+/**
+ * Volume point for a bar, or null if the bar is not renderable as a candle.
+ *
+ * The null check here must stay exactly as strict as _tvCandleFromInternal's. Series on one chart
+ * share a time scale, so a timestamp present in the volume series but missing from the candlestick
+ * series makes Lightweight Charts insert a *whitespace* point into the candlestick series. Its bar
+ * colorer then does ensureNotNull() on that hole and throws "Value is null" from inside the paint
+ * pass -- with no frame of our code on the stack, and far away from the setData call that caused
+ * it. Deriving both points from the same validity test is what keeps the two series aligned.
+ */
 function _tvVolFromInternal(c){
+  if (!_tvCandleFromInternal(c)) return null;
   const up = Number(c.c) >= Number(c.o);
   const time = _tvSecFromNs(c.t);
-  if (!Number.isFinite(time)) return null;
   const vv = Number(c.v ?? 0);
   return {
     time,
@@ -1840,19 +2521,350 @@ function tvResize(chart){
   }} catch {}
 }
 
+// ---------------- Bot run overlay ----------------
+//
+// Shows where rcbot entered and exited on this session, and -- more usefully -- where it
+// found a setup and refused it. The labelled-candidate analysis says the detectors see a
+// winning structure on 26 of 33 days while the gates keep 2, so the rejections are the
+// interesting objects: a grey dot sitting at the bottom of a move you can see with your own
+// eyes is a gate that needs explaining.
+let botRun = null;          // run_id currently overlaid, or null
+let botSession = null;      // { trades, fills, candidates } for the loaded symbol/day
+let botShowFills = true;
+let botShowRejects = false; // off by default: a session has ~30 of them and they crowd the chart
+let botReviewItems = [];    // run-wide queue from /api/botreviews
+let botReviewMode = 'trade';
+let botReviewIndex = 0;
+let botReviewDirty = false;
+let botReviewSaving = false;
+let botReviewCompleteFactors = true;
+
+function _botReviewQueue(){
+  return botReviewItems.filter(item => item.item_type === botReviewMode);
+}
+
+function _botReviewCurrent(){
+  const queue = _botReviewQueue();
+  if (!queue.length) return null;
+  botReviewIndex = Math.max(0, Math.min(botReviewIndex, queue.length - 1));
+  return queue[botReviewIndex];
+}
+
+function _botReviewSeekNs(item, phase='before'){
+  if (!item) return null;
+  const value = phase === 'after' ? item.after_ts_ns : item.before_ts_ns;
+  const ns = Number(value);
+  return Number.isFinite(ns) && ns > 0 ? ns : null;
+}
+
+function _botCandidateFactors(candidate){
+  if (Array.isArray(candidate?.blocking_factors)) return candidate.blocking_factors;
+  if (candidate?.outcome !== 'emitted' && Array.isArray(candidate?.failed_gates)){
+    return candidate.failed_gates;
+  }
+  return [];
+}
+
+/**
+ * Attaches markers to a series across Lightweight Charts versions.
+ * v3/v4 expose series.setMarkers(); v5 moved it to a standalone createSeriesMarkers()
+ * primitive that returns a handle you have to keep in order to update it later.
+ */
+function _applyMarkers(chart, series, markers){
+  if (!series) return;
+  try {
+    if (typeof series.setMarkers === 'function') { series.setMarkers(markers); return; }
+    const factory = window.LightweightCharts?.createSeriesMarkers;
+    if (typeof factory !== 'function') return;
+    if (chart._markerHandle && typeof chart._markerHandle.setMarkers === 'function') {
+      chart._markerHandle.setMarkers(markers);
+    } else {
+      chart._markerHandle = factory(series, markers);
+    }
+  } catch (e) {
+    console.warn('marker apply failed', e);
+  }
+}
+
+/**
+ * The bar a fill belongs to, as the time scale identifies it.
+ *
+ * Markers must carry a bar's OWN time, not the event's. Bars are keyed by bucket open
+ * (`_candle_msg` sends `t` = bucket start), so a fill at 08:41:05 tagged with 08:41:05 matches
+ * no bar on a 1m chart and Lightweight Charts snaps it forward to the next one -- every entry
+ * and exit drew a full bar late, and up to five minutes late on the 5m chart. Flooring to the
+ * chart's own timeframe is the same bucket arithmetic that produced the bars.
+ *
+ * Seconds, not nanoseconds: ns timestamps are ~1.8e18, far past Number.MAX_SAFE_INTEGER, so
+ * bucketing in ns would be done on a rounded value. Unix seconds are ~1.8e9 and exact.
+ */
+function _botMarkerTime(chart, ns){
+  const sec = _tvSecFromNs(ns);
+  const tfSec = Math.max(1, Math.round(tfNs(chart?.tf) / 1e9));
+  return Math.floor(sec / tfSec) * tfSec;
+}
+
+function _botMarkersFor(chart){
+  const out = [];
+
+  // The user's own fills, so a session can be reviewed on the chart it was traded from.
+  // Distinct colors from the bot's markers (blue/amber vs green/red) keep the two legible together.
+  if (typeof showMyTradeMarkers === 'undefined' || showMyTradeMarkers){
+    const mine = (typeof fills !== 'undefined' && Array.isArray(fills)) ? fills : [];
+    for (const f of mine){
+      if (f?.ts_ns == null) continue;
+      const buy = String(f.side).toUpperCase() === 'BUY';
+      out.push({
+        time: _botMarkerTime(chart, f.ts_ns),
+        position: buy ? 'belowBar' : 'aboveBar',
+        color: buy ? '#2962ff' : '#ffb300',
+        shape: buy ? 'arrowUp' : 'arrowDown',
+        text: `ME ${buy ? 'BUY' : 'SELL'} ${f.qty} @ ${Number(f.price).toFixed(2)}`,
+      });
+    }
+  }
+
+  if (!botSession) { out.sort((a, b) => a.time - b.time); return out; }
+
+  if (botShowFills){
+    for (const f of (botSession.fills || [])){
+      const buy = String(f.side).toUpperCase() === 'BUY';
+      const tag = String(f.tag || '');
+      out.push({
+        time: _botMarkerTime(chart, f.ts_ns),
+        position: buy ? 'belowBar' : 'aboveBar',
+        color: buy ? '#26a69a' : (tag === 'bailout' ? '#ff9f43' : '#ef5350'),
+        shape: buy ? 'arrowUp' : 'arrowDown',
+        text: `${buy ? 'BUY' : 'SELL'} ${f.qty} @ ${Number(f.price).toFixed(2)}${tag ? ' ' + tag : ''}`,
+      });
+    }
+  }
+
+  if (botShowRejects){
+    for (const c of (botSession.candidates || [])){
+      if (c.outcome === 'emitted') continue;
+      const gates = (c.failed_gates || []).join(', ');
+      out.push({
+        time: _botMarkerTime(chart, c.ts_ns),
+        position: 'belowBar',
+        color: 'rgba(140,150,165,0.85)',
+        shape: 'circle',
+        text: gates ? `x ${gates}` : 'x rejected',
+      });
+    }
+  }
+
+  // Lightweight Charts requires markers in ascending time order and silently misbehaves
+  // otherwise. Fills and candidates are each sorted but interleave.
+  out.sort((a, b) => a.time - b.time);
+  return out;
+}
+
+function refreshBotMarkers(){
+  for (const chart of charts.values()){
+    _applyMarkers(chart, chart.candleSeries, _botMarkersFor(chart));
+  }
+}
+
+async function loadBotSession(){
+  const sym = $('symbol')?.value?.trim?.().toUpperCase() ?? '';
+  const day = $('day')?.value?.trim?.() ?? '';
+  if (!botRun || !sym || !day){
+    botSession = null;
+    refreshBotMarkers();
+    renderBotWindow();
+    return;
+  }
+  try {
+    const resp = await fetch(
+      `/api/botrun?run=${encodeURIComponent(botRun)}&symbol=${encodeURIComponent(sym)}&day=${encodeURIComponent(day)}`
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    botSession = await resp.json();
+  } catch (e) {
+    console.warn('bot run load failed', e);
+    botSession = null;
+  }
+  refreshBotMarkers();
+  renderBotWindow();
+}
+
+async function loadBotReviewQueue(){
+  botReviewItems = [];
+  botReviewIndex = 0;
+  botReviewDirty = false;
+  botReviewCompleteFactors = true;
+  if (!botRun){
+    renderBotReviewPanel();
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/botreviews?run=${encodeURIComponent(botRun)}`);
+    const data = await resp.json().catch(()=>null);
+    if (!resp.ok || !data) throw new Error(data?.detail || `HTTP ${resp.status}`);
+    botReviewItems = Array.isArray(data.items) ? data.items : [];
+    botReviewCompleteFactors = data.complete_blocking_factors !== false;
+    if (!_botReviewQueue().length && botReviewItems.some(x => x.item_type === 'near_miss')){
+      botReviewMode = 'near_miss';
+    }
+  } catch (e) {
+    console.warn('bot review queue load failed', e);
+    setStatus(`Bot review load failed: ${e?.message ?? e}`);
+  }
+  renderBotReviewPanel();
+}
+
+function renderBotReviewPanel(){
+  const mode = $('bot-review-mode');
+  const counter = $('bot-review-counter');
+  const prev = $('bot-review-prev');
+  const next = $('bot-review-next');
+  const before = $('bot-review-before');
+  const after = $('bot-review-after');
+  const detail = $('bot-review-detail');
+  const note = $('bot-review-note');
+  const save = $('bot-review-save');
+  const status = $('bot-review-status');
+  if (!mode || !counter || !detail || !note) return;
+
+  mode.value = botReviewMode;
+  const queue = _botReviewQueue();
+  const item = _botReviewCurrent();
+  counter.textContent = item ? `${botReviewIndex + 1} of ${queue.length}` : `0 of ${queue.length}`;
+  prev.disabled = !item || botReviewIndex <= 0 || botReviewSaving;
+  next.disabled = !item || botReviewIndex >= queue.length - 1 || botReviewSaving;
+  before.disabled = !item || botReviewSaving;
+  after.disabled = !item || botReviewSaving;
+  save.disabled = !item || !botReviewDirty || botReviewSaving;
+
+  if (!item){
+    detail.textContent = botRun
+      ? (botReviewMode === 'trade' ? 'No taken trades in this run.' : 'No 1–2 factor near misses in this run.')
+      : 'Pick a bot run to start reviewing.';
+    if (!botReviewDirty) note.value = '';
+    note.disabled = true;
+    note.dataset.candidateId = '';
+    if (status) status.textContent = '';
+    return;
+  }
+
+  note.disabled = false;
+  const factors = (item.blocking_factors || []).join(', ');
+  const prices = [
+    Number.isFinite(Number(item.trigger_px)) ? `entry ${Number(item.trigger_px).toFixed(2)}` : '',
+    Number.isFinite(Number(item.stop_px)) ? `stop ${Number(item.stop_px).toFixed(2)}` : '',
+    Number.isFinite(Number(item.target_px)) ? `target ${Number(item.target_px).toFixed(2)}` : '',
+  ].filter(Boolean).join(' · ');
+  const result = item.item_type === 'trade'
+    ? `${_escHtml(item.reason || 'trade')} · ${Number(item.pnl || 0).toFixed(2)} P&amp;L`
+      + (Number.isFinite(Number(item.realized_r)) ? ` · ${Number(item.realized_r).toFixed(2)}R` : '')
+    : `blocked by ${_escHtml(factors)}`;
+  const features = item.features || {};
+  const context = [
+    Number.isFinite(Number(features.flow_z)) ? `flow ${Number(features.flow_z).toFixed(2)}` : '',
+    Number.isFinite(Number(features.spread)) ? `spread ${Number(features.spread).toFixed(2)}` : '',
+    Number.isFinite(Number(features.trailing_1m_volume))
+      ? `1m vol ${Math.trunc(Number(features.trailing_1m_volume)).toLocaleString()}` : '',
+  ].filter(Boolean).join(' · ');
+  detail.innerHTML =
+    `<strong>${_escHtml(item.symbol)} ${_escHtml(item.day)}</strong> · `
+    + `${_escHtml(item.detector || '')} ${_escHtml(item.grade || '')} · ${prices}`
+    + `<br>${result}${context ? ` · ${_escHtml(context)}` : ''}`
+    + (!botReviewCompleteFactors
+      ? '<br><span style="color:var(--warn);">Older export: re-export for regime/risk near misses.</span>'
+      : '');
+
+  if (note.dataset.candidateId !== item.candidate_id || !botReviewDirty){
+    note.value = item.review?.note || '';
+    note.dataset.candidateId = item.candidate_id;
+    botReviewDirty = false;
+    save.disabled = true;
+  }
+  if (status && !botReviewSaving){
+    status.textContent = item.review?.updated_at ? 'Saved' : 'Not reviewed';
+  }
+}
+
+async function saveBotReview(){
+  const item = _botReviewCurrent();
+  const note = $('bot-review-note');
+  const status = $('bot-review-status');
+  if (!item || !note || !botReviewDirty) return true;
+  botReviewSaving = true;
+  if (status) status.textContent = 'Saving…';
+  renderBotReviewPanel();
+  try {
+    const resp = await fetch('/api/botreviews', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        run: botRun,
+        candidate_id: item.candidate_id,
+        note: note.value,
+      }),
+    });
+    const data = await resp.json().catch(()=>null);
+    if (!resp.ok || !data) throw new Error(data?.detail || `HTTP ${resp.status}`);
+    item.review = data.review;
+    botReviewDirty = false;
+    if (status) status.textContent = 'Saved';
+    return true;
+  } catch (e) {
+    if (status) status.textContent = `Save failed: ${e?.message ?? e}`;
+    return false;
+  } finally {
+    botReviewSaving = false;
+    renderBotReviewPanel();
+  }
+}
+
+async function openBotReviewItem(item, phase='before'){
+  const ns = _botReviewSeekNs(item, phase);
+  if (!item || ns == null) return;
+  $('symbol').value = item.symbol;
+  $('day').value = item.day;
+  $('ts').value = nsToEt(ns);
+  await doLoad(true);
+}
+
+async function navigateBotReview(delta){
+  if (!(await saveBotReview())) return;
+  const queue = _botReviewQueue();
+  if (!queue.length) return;
+  botReviewIndex = Math.max(0, Math.min(botReviewIndex + delta, queue.length - 1));
+  botReviewDirty = false;
+  renderBotReviewPanel();
+  await openBotReviewItem(_botReviewCurrent(), 'before');
+}
+
+async function selectBotReviewCandidate(candidateId, open=true){
+  const item = botReviewItems.find(x => x.candidate_id === candidateId);
+  if (!item) return false;
+  if (!(await saveBotReview())) return false;
+  botReviewMode = item.item_type;
+  botReviewIndex = _botReviewQueue().findIndex(x => x.candidate_id === candidateId);
+  botReviewDirty = false;
+  renderBotReviewPanel();
+  if (open) await openBotReviewItem(item, 'before');
+  return true;
+}
+
 function tvSetData(chart){
   if (!chart?.candleSeries) return;
-  const candles = (chart.candles || []).filter(c=>c && Number.isFinite(c.t));
+  const candles = _tvRenderableBars(chart);
   const data = candles.map(_tvCandleFromInternal).filter(x=>x);
   const vols = candles.map(_tvVolFromInternal).filter(x=>x);
   const ts = chart.tv?.timeScale?.();
   const prevRange = ts?.getVisibleLogicalRange?.() || null;
-  const prevLen = (chart._lastSetDataLen != null) ? Number(chart._lastSetDataLen) : null;
+  const prevFirstT = (chart._tvSeriesFirstT != null) ? Number(chart._tvSeriesFirstT) : null;
   try {
     console.debug(`[tv] setData ${chart.id} tf=${chart.tf} candles=${data.length} vols=${vols.length}`);
     chart.candleSeries.setData(data);
     if (chart.volSeries) chart.volSeries.setData(vols);
-    chart._lastSetDataLen = data.length;
+    // What the series now holds. tvUpdateLast() appends from _tvSeriesLastT forward, and the
+    // prepend detection below compares against _tvSeriesFirstT.
+    chart._tvSeriesFirstT = candles.length ? Number(candles[0].t) : null;
+    chart._tvSeriesLastT = candles.length ? Number(candles[candles.length - 1].t) : null;
     // IMPORTANT: do NOT fitContent() on every setData. That "zooms out" the chart periodically
     // (especially on higher TF when completed candles are applied). Only auto-fit on initial load
     // or explicit snapshot reload.
@@ -1861,9 +2873,15 @@ function tvSetData(chart){
       try { ts?.fitContent?.(); } catch {}
     } else if (prevRange && ts?.setVisibleLogicalRange) {
       try {
-        // If we prepended history (len grew), shift the logical range so the user stays on the same bars.
-        if (prevLen != null && Number.isFinite(prevLen) && data.length > prevLen) {
-          const delta = data.length - prevLen;
+        // If we prepended history, shift the logical range so the user stays on the same bars.
+        // Count bars older than the previous first bar rather than comparing lengths: bars appended
+        // live via update() also grow the length, and treating that growth as a prepend shoved the
+        // view forward by that many bars on every later setData.
+        let delta = 0;
+        if (prevFirstT != null) {
+          while (delta < candles.length && Number(candles[delta].t) < prevFirstT) delta++;
+        }
+        if (delta > 0) {
           ts.setVisibleLogicalRange({ from: prevRange.from + delta, to: prevRange.to + delta });
         } else {
           ts.setVisibleLogicalRange(prevRange);
@@ -1872,6 +2890,9 @@ function tvSetData(chart){
     }
     if (chart.hudEl) chart.hudEl.textContent = `Bars: ${data.length}`;
     chart._indDirty = true;
+    // setData drops existing markers, so any bot overlay has to be re-applied here rather
+    // than only when the run is selected.
+    if (botSession) _applyMarkers(chart, chart.candleSeries, _botMarkersFor(chart));
   } catch (e) {
     const msg = `Chart setData failed (tf=${chart.tf}): ${e?.message ?? e}`;
     console.error(msg, e);
@@ -1879,16 +2900,42 @@ function tvSetData(chart){
   }
 }
 
+/**
+ * Pushes every bar the series has not seen yet, plus its current newest bar (which may have been
+ * updated in place), via update().
+ *
+ * This used to push only the newest bar. That was fine while one redraw ran per new bar, but any
+ * time two or more bars were appended between redraws -- a hidden tab, where rAF is frozen while the
+ * stream keeps running, or a burst that opens several buckets in one frame -- every bar but the last
+ * never reached the series. The chart then showed a hole where the EMA (rebuilt from chart.candles
+ * with setData) ran straight through, and on refocus it looked like the chart had skipped ahead.
+ */
 function tvUpdateLast(chart){
   if (!chart?.candleSeries) return;
   const n = chart.candles?.length || 0;
   if (n === 0) return;
+  const seriesLastT = (chart._tvSeriesLastT != null) ? Number(chart._tvSeriesLastT) : null;
+  if (seriesLastT == null) {
+    // The series has never been populated; update() cannot bootstrap it.
+    tvSetData(chart);
+    return;
+  }
+  // Walk back from the tail to the bar the series already has as its newest. update() rejects any
+  // time older than that, so only this tail may be pushed.
+  let i = n - 1;
+  while (i >= 0 && Number(chart.candles[i].t) > seriesLastT) i--;
+  const start = (i >= 0 && Number(chart.candles[i].t) === seriesLastT) ? i : i + 1;
   const last = chart.candles[n-1];
-  const c = _tvCandleFromInternal(last);
-  const v = _tvVolFromInternal(last);
   try {
-    if (c) chart.candleSeries.update(c);
-    if (v && chart.volSeries) chart.volSeries.update(v);
+    for (let j = start; j < n; j++) {
+      const bar = chart.candles[j];
+      const c = _tvCandleFromInternal(bar);
+      if (!c) continue;
+      chart.candleSeries.update(c);
+      const v = _tvVolFromInternal(bar);
+      if (v && chart.volSeries) chart.volSeries.update(v);
+      chart._tvSeriesLastT = Number(bar.t);
+    }
   } catch (e) {
     const msg = `Chart update failed (tf=${chart.tf}): ${e?.message ?? e}`;
     console.error(msg, e);
@@ -2112,7 +3159,7 @@ function tvRenderIndicators(chart){
   if (!chart?._indDirty) return;
   chart._indDirty = false;
   tvEnsureIndicators(chart);
-  const candles = (chart.candles || []).filter(c=>c && Number.isFinite(c.t));
+  const candles = _tvRenderableBars(chart);
   if (!candles.length) return;
   if (chart.emaSeries && chart.indEmaEl?.checked) {
     try { chart.emaSeries.setData(_computeEmaPoints(candles, chart.emaPeriod || 9)); } catch (e) { console.error('EMA setData failed', e); }
@@ -2157,9 +3204,11 @@ function flushPendingCandles(chart){
 }
 
 function _scheduleRedraw(chart){
-  if (chart._raf) return;
-  chart._raf = requestAnimationFrame(()=>{
-    chart._raf = 0;
+  if (chart._redraw) return;
+  // Timer-backed frame (see _requestFrame): when rAF is starved the series still gets its new bars,
+  // and Lightweight Charts paints them on its own frame the moment the page is visible again.
+  chart._redraw = _requestFrame(()=>{
+    chart._redraw = null;
     drawChart(chart);
   });
 }
@@ -2186,9 +3235,14 @@ function updateChartFromTrade(chart, tsNs, price, size){
   if (!Number.isFinite(tsNs) || !Number.isFinite(price)) return;
   const tfn = tfNs(chart.tf);
   const bucket = Math.floor(tsNs / tfn) * tfn;
-  chart.liveBucket = bucket;
   const last = chart.candles.length ? chart.candles[chart.candles.length-1] : null;
   const vAdd = Number(size || 0);
+  // A trade older than the newest bar (a rewind, or a late-arriving print) must not become the live
+  // bucket. Assigning it unconditionally pinned liveBucket to a bar that is already closed, and
+  // upsertCandle then discarded every incoming candle for that bucket forever -- the chart froze
+  // while the book and tape kept moving.
+  if (last && last.t > bucket) return;
+  chart.liveBucket = bucket;
   if (last && last.t === bucket){
     last.c = price;
     last.h = Math.max(last.h, price);
@@ -2250,20 +3304,56 @@ function makeEntryHtml(){
         <div class="lbl">Route</div>
         <input id="entry-route" placeholder="ROUTE (e.g. SMRTL)" />
 
-        <div class="lbl">Display</div>
-        <input id="entry-display" class="num" type="number" min="0" step="1" value="0" title="0 = show full size"/>
+        <div class="lbl"><label for="entry-display">Display size</label></div>
+        <div class="entryRow2">
+          <input id="entry-display" class="num" type="number" min="0" step="1" value="0" title="Shares shown on the book; 0 shows the full size"/>
+          <span class="entryHint">0 = show full size</span>
+        </div>
       </div>
+
+      <div class="entryPreview" id="entry-preview" aria-live="polite"></div>
 
       <div class="entryBtns">
         <button id="entry-send-buy" class="entryBtn entryBuy">BUY</button>
         <button id="entry-send-sell" class="entryBtn entrySell">SELL</button>
       </div>
 
-      <div class="entryHint">
-        Local fill sim (MKT/LMT/STOP/STOP-LMT). Price helpers use current Book/Tape.
-      </div>
+      <div class="entryMsg" id="entry-msg" role="alert"></div>
     </div>
   `;
+}
+
+/** One line summarising what the order would do: cost, current position, buying power left. */
+function _entryPreviewParts(o){
+  const { shares, px, posShares, posAvg, bpEnabled, bpLeft } = o || {};
+  const out = [];
+  const q = Math.floor(Number(shares) || 0);
+  const est = (q > 0 && Number(px) > 0) ? q * Number(px) : null;
+  out.push({ k: 'Est. cost', v: est == null ? '—' : `$${est.toFixed(2)}`, over: bpEnabled && est != null && bpLeft != null && est > bpLeft });
+  const ps = Number(posShares) || 0;
+  out.push({ k: 'Position', v: ps ? `${ps} sh @ ${Number(posAvg || 0).toFixed(4)}` : 'flat', over: false });
+  if (bpEnabled) out.push({ k: 'Buying power left', v: bpLeft == null ? '—' : `$${Math.max(0, bpLeft).toFixed(0)}`, over: bpLeft != null && bpLeft <= 0 });
+  return out;
+}
+
+function renderEntryPreview(){
+  const el = $('entry-preview');
+  if (!el || el.offsetParent === null) return;
+  const sym = String($('symbol')?.value || '').trim().toUpperCase();
+  const t = $('entry-ordtype')?.value || 'LMT';
+  const px = _estimateBuyPxForOrder(t, $('entry-lmt')?.value, $('entry-stop')?.value);
+  const p = positions.get(sym);
+  const bpEnabled = _buyingPowerEnabled();
+  const bpLeft = bpEnabled ? (_buyingPower() - _longNotional(sym) - _openBuyNotional(sym)) : null;
+  const parts = _entryPreviewParts({ shares: $('entry-shares')?.value, px, posShares: p?.shares, posAvg: p?.avgCost, bpEnabled, bpLeft });
+  el.innerHTML = parts.map(x=> `<span>${_escHtml(x.k)}: <b class="${x.over ? 'over' : ''}">${_escHtml(x.v)}</b></span>`).join('');
+}
+
+function setEntryMsg(msg, ok = false){
+  const el = $('entry-msg');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('ok', !!ok);
 }
 
 function initEntryWindow(){
@@ -2326,14 +3416,17 @@ function initEntryWindow(){
     const route = String(routeEl?.value || '').trim();
     const display = Number($('entry-display')?.value || 0);
 
-    if (!symbol) { setErr('Entry: missing symbol'); return; }
-    if (!Number.isFinite(shares) || shares <= 0) { setErr('Entry: invalid share size'); return; }
-    if ((ordType === 'LMT' || ordType === 'STOPLMT') && (!Number.isFinite(lmt) || lmt == null)) { setErr('Entry: limit price required'); return; }
-    if ((ordType === 'STOP' || ordType === 'STOPLMT') && (!Number.isFinite(stop) || stop == null)) { setErr('Entry: stop trigger required'); return; }
-    if (ordType !== 'MKT' && ordType !== 'LMT' && ordType !== 'STOP' && ordType !== 'STOPLMT') { setErr('Entry: invalid order type'); return; }
+    const fail = (m, el)=>{ setEntryMsg(m); setErr(`Entry: ${m}`); try { el?.focus?.(); } catch {} };
+    if (!symbol) { fail('missing symbol', $('symbol')); return; }
+    if (!Number.isFinite(shares) || shares <= 0) { fail('invalid share size', sharesEl); return; }
+    if ((ordType === 'LMT' || ordType === 'STOPLMT') && (!Number.isFinite(lmt) || lmt == null)) { fail('limit price required', lmtEl); return; }
+    if ((ordType === 'STOP' || ordType === 'STOPLMT') && (!Number.isFinite(stop) || stop == null)) { fail('stop trigger required', stopEl); return; }
+    if (ordType !== 'MKT' && ordType !== 'LMT' && ordType !== 'STOP' && ordType !== 'STOPLMT') { fail('invalid order type'); return; }
 
     setErr('');
-    placeOrder({
+    setEntryMsg('');
+    const errBefore = $('err')?.textContent || '';
+    const placed = placeOrder({
       symbol,
       side,
       type: ordType,
@@ -2343,10 +3436,19 @@ function initEntryWindow(){
       route: route || null,
       display,
     });
+    const errNow = $('err')?.textContent || '';
+    if (placed == null && errNow && errNow !== errBefore) setEntryMsg(errNow.replace(/^Order: /, ''));
+    else if (placed != null) setEntryMsg(`${side} ${Math.floor(shares)} ${symbol.toUpperCase()} ${ordType} sent (${placed})`, true);
+    renderEntryPreview();
   };
 
   buyBtn?.addEventListener('click', (e)=>{ e.preventDefault(); send('BUY'); });
   sellBtn?.addEventListener('click', (e)=>{ e.preventDefault(); send('SELL'); });
+  for (const el of [ordEl, sharesEl, lmtEl, stopEl]) el?.addEventListener('input', renderEntryPreview);
+  ordEl?.addEventListener('change', renderEntryPreview);
+  // Prices move with the replay; a slow poll keeps the estimate current without touching the hot path.
+  setInterval(renderEntryPreview, 500);
+  renderEntryPreview();
 }
 
 // ---------------- Positions / Portfolio (UI-only; no fills/PnL yet) ----------------
@@ -2384,13 +3486,17 @@ function captureLayout(){
     if (!id) return;
     // Windows explicitly "closed" via the X button should not be persisted in layout at all.
     if (w?.dataset?.closed === '1') return;
+    // A maximized window is saved at its normal size so reloading doesn't strand it full-screen.
+    let rr = null;
+    try { rr = JSON.parse(w.dataset.restoreRect || 'null'); } catch {}
     wins[id] = {
-      x: _numPx(w.style.left, 0),
-      y: _numPx(w.style.top, 0),
-      w: _numPx(w.style.width, 420),
-      h: _numPx(w.style.height, 300),
+      x: rr ? rr.x : _numPx(w.style.left, 0),
+      y: rr ? rr.y : _numPx(w.style.top, 0),
+      w: rr ? rr.w : _numPx(w.style.width, 420),
+      h: rr ? rr.h : _numPx(w.style.height, 300),
       z: _numPx(w.style.zIndex, 0),
       hidden: (w.style.display === 'none'),
+      min: w.classList.contains('wmin'),
     };
   });
   const chartLayouts = [];
@@ -2399,13 +3505,16 @@ function captureLayout(){
       const w = ch?.win;
       if (!w) continue;
       if (w?.dataset?.closed === '1') continue;
+      let rr = null;
+      try { rr = JSON.parse(w.dataset.restoreRect || 'null'); } catch {}
       chartLayouts.push({
         id: ch.id,
         tf: ch.tf,
-        x: _numPx(w.style.left, 0),
-        y: _numPx(w.style.top, 0),
-        w: _numPx(w.style.width, 820),
-        h: _numPx(w.style.height, 680),
+        x: rr ? rr.x : _numPx(w.style.left, 0),
+        y: rr ? rr.y : _numPx(w.style.top, 0),
+        w: rr ? rr.w : _numPx(w.style.width, 820),
+        h: rr ? rr.h : _numPx(w.style.height, 680),
+        min: w.classList.contains('wmin'),
       });
     }
   } catch {}
@@ -2435,6 +3544,7 @@ function applyLayoutToExistingWindows(layout){
     if (Number.isFinite(Number(r.w))) w.style.width = `${Math.max(260, Number(r.w))}px`;
     if (Number.isFinite(Number(r.h))) w.style.height = `${Math.max(200, Number(r.h))}px`;
     if (r.hidden) w.style.display = 'none';
+    if (r.min && !w.classList.contains('wmin')) toggleMinimizeWindow(w);
   }
 }
 
@@ -2469,11 +3579,53 @@ const HK_DEFAULTS = {
   l2: {},
 };
 
+// Bindings introduced after hotkeys.json v2. They are merged into older saved files once (on the
+// v2 -> v3 upgrade), and only onto chords that are still free, so nothing the user bound is lost.
+const HK_V3_DEFAULTS = {
+  global: {
+    'Space': { cmd: 'replay.toggle', args: {} },
+    'Alt+Left': { cmd: 'replay.back_1m', args: {} },
+    'Alt+Right': { cmd: 'replay.fwd_1m', args: {} },
+    'Alt+Shift+Left': { cmd: 'replay.back_5m', args: {} },
+    'Alt+Shift+Right': { cmd: 'replay.fwd_5m', args: {} },
+    '[': { cmd: 'replay.slower', args: {} },
+    ']': { cmd: 'replay.faster', args: {} },
+    'N': { cmd: 'replay.next_setup', args: {} },
+  },
+};
+for (const [ctx, m] of Object.entries(HK_V3_DEFAULTS)) Object.assign(HK_DEFAULTS[ctx], m);
+
+/** Adds HK_V3_DEFAULTS to bindings saved before v3, skipping chords or commands already in use. */
+function _migrateHotkeyBindings(bindings, fromVersion){
+  const out = JSON.parse(JSON.stringify(bindings || {}));
+  if (Number(fromVersion || 0) >= 3) return out;
+  for (const [ctx, m] of Object.entries(HK_V3_DEFAULTS)){
+    out[ctx] = out[ctx] || {};
+    const used = new Set(Object.values(out[ctx]).map(b=> b?.cmd));
+    for (const [chord, b] of Object.entries(m)){
+      if (out[ctx][chord] || used.has(b.cmd)) continue;
+      out[ctx][chord] = JSON.parse(JSON.stringify(b));
+    }
+  }
+  return out;
+}
+
 const BASE_COMMANDS = [
   { id: 'trade.buy', label: 'Buy (uses Order Entry settings)', contexts: ['global','entry'] },
   { id: 'trade.sell', label: 'Sell (uses Order Entry settings)', contexts: ['global','entry'] },
   { id: 'risk.flatten_all', label: 'Close all positions (flatten)', contexts: ['global'] },
   { id: 'risk.cancel_all_orders', label: 'Close all open orders (cancel all)', contexts: ['global'] },
+  { id: 'replay.toggle', label: 'Play / pause', contexts: ['global'] },
+  { id: 'replay.back_1m', label: 'Back 1 minute', contexts: ['global'] },
+  { id: 'replay.fwd_1m', label: 'Forward 1 minute', contexts: ['global'] },
+  { id: 'replay.back_5m', label: 'Back 5 minutes', contexts: ['global'] },
+  { id: 'replay.fwd_5m', label: 'Forward 5 minutes', contexts: ['global'] },
+  { id: 'replay.slower', label: 'Slower replay speed', contexts: ['global'] },
+  { id: 'replay.faster', label: 'Faster replay speed', contexts: ['global'] },
+  { id: 'replay.next_setup', label: 'Jump to next setup', contexts: ['global'] },
+  { id: 'replay.skip_end', label: 'Skip to end of data', contexts: ['global'] },
+  { id: 'layout.tile', label: 'Tile all windows', contexts: ['global'] },
+  { id: 'layout.reset', label: 'Reset layout', contexts: ['global'] },
 ];
 
 let hk = null; // bindings only: {context: {chord: {cmd,args}}}
@@ -2594,20 +3746,20 @@ function _normalizeHotkeysState(obj){
   // Accept:
   // - v1: bindings map {global:{...}, entry:{...}, ...}
   // - v2: {version:2, bindings:{...}, customCommands:{...}}
-  const out = { version: 2, bindings: _clone(HK_DEFAULTS), customCommands: {} };
+  const out = { version: 3, bindings: _clone(HK_DEFAULTS), customCommands: {} };
   if (!obj || typeof obj !== 'object') return out;
   if (obj.bindings && typeof obj.bindings === 'object') {
-    out.bindings = _clone(obj.bindings);
+    out.bindings = _migrateHotkeyBindings(obj.bindings, obj.version);
     if (obj.customCommands && typeof obj.customCommands === 'object') out.customCommands = _clone(obj.customCommands);
     return out;
   }
   // v1
-  out.bindings = _clone(obj);
+  out.bindings = _migrateHotkeyBindings(obj, 1);
   return out;
 }
 
 function exportHotkeysState(){
-  return { version: 2, bindings: _clone(hk || HK_DEFAULTS), customCommands: _clone(hkCustom || {}) };
+  return { version: 3, bindings: _clone(hk || HK_DEFAULTS), customCommands: _clone(hkCustom || {}) };
 }
 
 function _allCommands(){
@@ -2715,7 +3867,14 @@ function findHotkeyWarnings(){
       }
     }
   }
+  for (const cmd of ['trade.buy', 'trade.sell']){
+    if (!Object.values(hk?.global || {}).some(b=> b?.cmd === cmd)) out.push({ctx: 'global', chord: '—', cmd, kind: 'no hotkey'});
+  }
   return out;
+}
+
+function _cmdLabel(id){
+  return _allCommands().find(c=> c.id === id)?.label ?? String(id || '');
 }
 
 function executeCommand(cmdId, args){
@@ -2730,6 +3889,20 @@ function executeCommand(cmdId, args){
     catch (e) { setErr(`Command failed: ${e?.message ?? e}`); }
     return;
   }
+  const replayCmds = {
+    'replay.toggle': ()=>togglePlay(),
+    'replay.back_1m': ()=>jumpBySeconds(-60),
+    'replay.fwd_1m': ()=>jumpBySeconds(60),
+    'replay.back_5m': ()=>jumpBySeconds(-300),
+    'replay.fwd_5m': ()=>jumpBySeconds(300),
+    'replay.slower': ()=>stepSpeed(-1),
+    'replay.faster': ()=>stepSpeed(1),
+    'replay.next_setup': ()=>doNextSetup(),
+    'replay.skip_end': ()=>{ if (!blindMode) doSkipToEnd(true); },
+    'layout.tile': ()=>tileWindows(),
+    'layout.reset': ()=>resetLayout(),
+  };
+  if (replayCmds[id]) { replayCmds[id](); return; }
   if (id === 'risk.cancel_all_orders') {
     const nowNs = (playheadNs ?? loadedStartNs ?? null);
     for (const o of orders.values()){
@@ -3148,7 +4321,7 @@ function makeHotkeysHtml(){
         </div>
         <div style="height:8px;"></div>
         <div class="setHint">
-          Use the <code>Commands</code> window to create DAS scripts, then bind them here (command id <code>das:&lt;id&gt;</code>).
+          Create scripts in the <code>Commands</code> window; they appear here as “CMD: name” ready to bind.
         </div>
       </div>
     </div>
@@ -3175,7 +4348,9 @@ function renderHotkeys(){
 
   const ws = findHotkeyWarnings();
   warns.innerHTML = ws.length
-    ? `<span class="hkWarn">Warnings:</span> ` + ws.slice(0,6).map(x=>`[${x.ctx}] ${x.chord} → ${x.cmd} (${x.kind})`).join('  ')
+    ? `<span class="hkWarn">Warnings:</span> ` + ws.slice(0,6).map(x=> _escHtml(x.kind === 'no hotkey'
+        ? `${_cmdLabel(x.cmd)} has no global hotkey`
+        : `[${x.ctx}] ${x.chord} → ${_cmdLabel(x.cmd)} (${x.kind})`)).join(' · ')
     : 'Tip: click a window (Entry/Chart/Tape/L2) to activate that hotkey context.';
 
   const q = String(hkFilter || '').trim().toLowerCase();
@@ -3192,10 +4367,14 @@ function renderHotkeys(){
     const binding = bindings.length ? bindings.join(', ') : '';
     const text = (c.label + ' ' + c.id + ' ' + binding).toLowerCase();
     if (q && !text.includes(q)) continue;
+    const essential = (c.id === 'trade.buy' || c.id === 'trade.sell') && hkTab === 'global';
+    const unbound = essential
+      ? `<span class="hkWarn" title="No global hotkey sends this order">unbound</span>`
+      : `<span class="entryHint">(unbound)</span>`;
     rows.push(`
       <tr>
-        <td><div style="font-weight:900;">${_escHtml(c.label)}</div><div class="entryHint">${_escHtml(c.id)}</div></td>
-        <td>${binding ? `<span class="hkBadge">${_escHtml(binding)}</span>` : `<span class="entryHint">(unbound)</span>`}</td>
+        <td title="${_escHtml(c.id)}"><div style="font-weight:900;">${_escHtml(c.label)}</div></td>
+        <td>${binding ? `<span class="hkBadge">${_escHtml(binding)}</span>` : unbound}</td>
         <td>${_escHtml(hkTab.toUpperCase())}</td>
         <td style="display:flex; gap:8px; justify-content:flex-end;">
           <button class="wbtn" data-act="rec" data-cmd="${_escHtml(c.id)}">Record</button>
@@ -3358,6 +4537,40 @@ function makeSettingsHtml(){
             <div class="setHint">
               Market orders that exhaust the visible Level 2 book sweep deeper at a worse price. Slippage scales with how far your size exceeds displayed depth.
             </div>
+            <div style="height:14px;"></div>
+            <div style="height:1px; background: rgba(34,48,69,0.65);"></div>
+            <div style="height:14px;"></div>
+            <div style="color:var(--muted); font-size:12px; font-weight:900;">Risk Rails</div>
+            <div style="height:10px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              <input type="checkbox" id="set-maxloss-enabled"/>
+              Enforce daily max loss (lockout)
+            </label>
+            <div style="height:8px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              Max loss ($)
+              <input id="set-maxloss" class="num" type="number" min="1" step="10" value="100" style="width:120px;"/>
+            </label>
+            <div style="height:8px;"></div>
+            <div class="setHint">
+              Once realized P&amp;L hits the cap, only orders that reduce an existing position are accepted — you can always flatten, never add risk. Trains the same discipline a real account enforces.
+            </div>
+            <div style="height:14px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              <input type="checkbox" id="set-hide-pnl"/>
+              Hide open P&amp;L while trading
+            </label>
+            <div style="height:8px;"></div>
+            <div class="setHint">
+              Masks the dollar P&amp;L columns in Positions and History (shares and cost stay visible). Manage the trade off the chart, not the blotter; the practice summary still shows the real numbers.
+            </div>
+            <div style="height:14px;"></div>
+            <label class="hint" style="display:flex; align-items:center; gap:10px;">
+              <input type="checkbox" id="set-fill-sound"/>
+              Play a sound on fills
+            </label>
+            <div style="height:8px;"></div>
+            <div class="setHint">Every fill, partial and rejection also shows a notification in the bottom-right corner.</div>
           </div>
         </div>
         <div class="setPane" id="set-pane-layout" style="display:none;">
@@ -3368,8 +4581,17 @@ function makeSettingsHtml(){
               <button class="wbtn" id="layoutSaveAs" title="Save the current layout to a custom file">Save As…</button>
             </div>
             <div style="height:10px;"></div>
+            <div class="setRow">
+              <button class="wbtn primary" data-layout="trading" title="Book, tape, charts, order entry, positions and orders">Trading preset</button>
+              <button class="wbtn primary" data-layout="review" title="Charts, bot run and trade history">Review preset</button>
+              <button class="wbtn" data-layout="tile" title="Arrange every open window in a grid">Tile windows</button>
+              <button class="wbtn" data-layout="reset" title="Built-in positions and the default 5m / 1m / 10s charts">Reset layout</button>
+            </div>
+            <div style="height:10px;"></div>
             <div class="setHint">
               Layout auto-saves to <code>Configs/layout.json</code>. “Save As…” writes an additional JSON file under <code>Configs/</code>.
+              Windows that end up off-screen (e.g. a layout saved on a bigger monitor) are pulled back into view on load and when the browser is resized.
+              Double-click a title bar to maximize; “–” minimizes.
             </div>
           </div>
         </div>
@@ -3377,7 +4599,13 @@ function makeSettingsHtml(){
           <div class="setSection">
             <div style="color:var(--muted); font-size:12px; font-weight:900;">About</div>
             <div style="height:8px;"></div>
-            <div class="setHint">Trading simulator settings. (More tabs can be added here over time.)</div>
+            <table class="posTable" id="aboutInfo"></table>
+          </div>
+          <div style="height:10px;"></div>
+          <div class="setSection">
+            <div style="color:var(--muted); font-size:12px; font-weight:900;">Hotkey cheat sheet</div>
+            <div style="height:8px;"></div>
+            <table class="posTable" id="aboutKeys"></table>
           </div>
         </div>
       </div>
@@ -3397,6 +4625,7 @@ function initSettingsWindow(){
       const el = document.getElementById(`set-pane-${p}`);
       if (el) el.style.display = (p === settingsTab) ? 'block' : 'none';
     }
+    if (settingsTab === 'about') renderAbout();
   };
   document.querySelectorAll('.setTab').forEach(b=>{
     b.addEventListener('click', (e)=>{
@@ -3511,7 +4740,60 @@ function initSettingsWindow(){
       saveSimSettings();
       setStatus(`Base slippage set to ${Number(simSettings.slippageTicks)} tick(s)`);
     });
+
+    // Risk rails: daily max loss lockout
+    const mlOn = document.getElementById('set-maxloss-enabled');
+    const mlEl = document.getElementById('set-maxloss');
+    if (mlOn) mlOn.checked = !!simSettings.maxDailyLossEnabled;
+    if (mlEl) mlEl.value = String(Number.isFinite(Number(simSettings.maxDailyLoss)) ? Number(simSettings.maxDailyLoss) : 100);
+    const syncMlUi = ()=>{
+      const on = !!mlOn?.checked;
+      if (mlEl) mlEl.disabled = !on;
+      mlEl?.classList?.toggle?.('entryDisabled', !on);
+    };
+    syncMlUi();
+    mlOn?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      simSettings.maxDailyLossEnabled = !!mlOn.checked;
+      saveSimSettings();
+      syncMlUi();
+      setStatus(simSettings.maxDailyLossEnabled ? 'Daily max loss lockout enabled' : 'Daily max loss lockout disabled');
+    });
+    mlEl?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      const v = Number(mlEl.value);
+      simSettings.maxDailyLoss = (Number.isFinite(v) && v > 0) ? v : 100;
+      mlEl.value = String(simSettings.maxDailyLoss);
+      saveSimSettings();
+      setStatus(`Daily max loss set to $${Number(simSettings.maxDailyLoss).toFixed(0)}`);
+    });
+
+    // Hide open P&L
+    const hp = document.getElementById('set-hide-pnl');
+    if (hp) hp.checked = !!simSettings.hidePnl;
+    hp?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      simSettings.hidePnl = !!hp.checked;
+      saveSimSettings();
+      renderPositions();
+      renderHistory();
+      try { renderPracticeWindow(); } catch {}
+      setStatus(simSettings.hidePnl ? 'Open P&L hidden' : 'Open P&L visible');
+    });
+
+    const fs = document.getElementById('set-fill-sound');
+    if (fs) fs.checked = !!simSettings.fillSound;
+    fs?.addEventListener('change', ()=>{
+      if (!simSettings) simSettings = loadSimSettings();
+      simSettings.fillSound = !!fs.checked;
+      saveSimSettings();
+      if (fs.checked) _fillBeep('BUY');
+    });
   } catch {}
+  document.querySelectorAll('[data-layout]').forEach(b=> b.addEventListener('click', (e)=>{
+    e.preventDefault();
+    runLayoutAction(b.getAttribute('data-layout'));
+  }));
   document.getElementById('layoutSaveAs')?.addEventListener('click', async (e)=>{
     e.preventDefault();
     try {
@@ -3520,6 +4802,34 @@ function initSettingsWindow(){
       setErr(String(err?.message ?? err));
     }
   });
+}
+
+function runLayoutAction(kind){
+  if (kind === 'tile') return tileWindows();
+  if (kind === 'reset') return resetLayout();
+  return applyLayoutPreset(kind);
+}
+
+function renderAbout(){
+  const info = $('aboutInfo'), keys = $('aboutKeys');
+  const ai = (typeof APP_INFO !== 'undefined' && APP_INFO) ? APP_INFO : {};
+  const row = (k, v)=> `<tr><td style="color:var(--muted)">${_escHtml(k)}</td><td style="white-space:normal">${_escHtml(v ?? '—')}</td></tr>`;
+  if (info) info.innerHTML = [
+    row('Build', ai.build),
+    row('Data folder', ai.data_dir),
+    row('Configs folder', ai.configs_dir),
+    row('Bot runs folder', ai.botruns_dir),
+    row('Chart engine', `Lightweight Charts ${window.LightweightCharts?.version?.() ?? ''}`.trim()),
+  ].join('');
+  if (!keys) return;
+  if (!hk) hk = loadHotkeys();
+  const rows = [];
+  for (const ctx of HK_CONTEXTS){
+    for (const [chord, b] of Object.entries(hk?.[ctx] || {}).sort((a,b)=> a[0].localeCompare(b[0]))){
+      rows.push(`<tr><td><span class="hkBadge">${_escHtml(chord)}</span></td><td>${_escHtml(_cmdLabel(b?.cmd))}</td><td style="color:var(--muted)">${_escHtml(ctx.toUpperCase())}</td></tr>`);
+    }
+  }
+  keys.innerHTML = `<thead><tr><th>Key</th><th>Action</th><th>Context</th></tr></thead><tbody>${rows.join('') || '<tr><td colspan="3">No hotkeys bound.</td></tr>'}</tbody>`;
 }
 
 // ---------------- Commands window (DAS-like scripting) ----------------
@@ -3534,16 +4844,14 @@ function makeCommandsHtml(){
           <button class="wbtn" id="cmdSave">Save</button>
         </div>
         <div class="cmdList" id="cmdList"></div>
-        <div class="entryHint">
-          Bind via Hotkeys using command id: <span class="badge">das:&lt;id&gt;</span>
-        </div>
+        <div class="entryHint">Bind in Settings → Hotkeys.</div>
       </div>
       <div class="cmdRight">
         <div class="cmdRow">
-          <label class="hint" style="display:flex; gap:6px; align-items:center;">
-            Name <input id="cmdName" placeholder="My DAS Command" style="width:260px;"/>
+          <label class="hint cmdNameLbl">
+            Name <input id="cmdName" placeholder="My DAS Command"/>
           </label>
-          <span class="badge" id="cmdId">(no selection)</span>
+          <span class="badge" id="cmdId" hidden>(no selection)</span>
         </div>
         <textarea class="cmdTa" id="cmdScript" spellcheck="false" placeholder="lmtprice = ask - .10; shares = 5000 / lmtprice; BUY;"></textarea>
         <div class="cmdBtns">
@@ -3577,9 +4885,10 @@ function renderCommands(){
     const on = (id === cmdSelectedId);
     // Command names and ids are user-authored and persist to Configs/commands.json, so an
     // unescaped value here is stored XSS that reloads for every tab.
-    rows.push(`<div class="cmdItem ${on?'on':''}" data-id="${_escHtml(id)}">
+    const script = String(c.script || '').replace(/\s+/g, ' ').trim();
+    rows.push(`<div class="cmdItem ${on?'on':''}" data-id="${_escHtml(id)}" title="das:${_escHtml(id)}">
       <div class="cmdName">${_escHtml(name)}</div>
-      <div class="cmdSub">das:${_escHtml(id)}</div>
+      <div class="cmdSub">${_escHtml(script.length > 44 ? script.slice(0, 43) + '…' : script)}</div>
     </div>`);
   }
   list.innerHTML = rows.join('') || `<div class="cmdItem"><div class="cmdSub">No commands yet. Click “New”.</div></div>`;
@@ -3606,7 +4915,7 @@ function _loadCmdToEditor(){
     if (scEl) scEl.value = '';
     return;
   }
-  if (nameEl) nameEl.value = String(c.name||'');
+  if (nameEl) { nameEl.value = String(c.name||''); nameEl.title = `Command id: das:${String(c.id||'')}`; }
   if (idEl) idEl.textContent = `das:${String(c.id||'')}`;
   if (scEl) scEl.value = String(c.script||'');
 }
@@ -3809,12 +5118,18 @@ function renderPositions(){
       ? ((lastPx - cost) * (sh >= 0 ? 1 : -1))
       : null;
 
+    // "Hide P&L" drill: keep shares/cost/last so the position is manageable, but mask the
+    // running dollar amounts that pull eyes off the chart.
+    const pnlHidden = (typeof _hidePnl === 'function') && _hidePnl();
     const cell = (k)=>{
       // The symbol comes from a free-text input, so it must be escaped before reaching innerHTML.
       if (k === 'ticker') return _escHtml(symbol);
       if (k === 'shares') return String(sh);
       if (k === 'cost') return (cost == null || !Number.isFinite(cost)) ? '' : cost.toFixed(4);
       if (k === 'last') return (lastPx == null || !Number.isFinite(lastPx)) ? '' : lastPx.toFixed(4);
+      if (pnlHidden && (k === 'plps' || k === 'open_pl' || k === 'total_pl')) {
+        return `<span style="color:var(--muted);">•••</span>`;
+      }
       if (k === 'plps') {
         if (plps == null || !Number.isFinite(plps)) return '';
         const cls = plps >= 0 ? 'posUp' : 'posDn';
@@ -3884,6 +5199,316 @@ function initPositionsWindow(){
   renderPositions();
 }
 
+// ---------------- Bot run window ----------------
+function makeBotHtml(){
+  return `
+    <div style="display:flex; flex-direction:column; gap:8px; height:100%; min-height:0;">
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <select id="bot-run" class="num" style="min-width:230px; max-width:100%;" aria-label="Bot run">
+          <option value="">(no bot run)</option>
+        </select>
+        <label style="display:flex; align-items:center; gap:5px; font-size:12px;">
+          <input type="checkbox" id="bot-show-fills" checked/> entries &amp; exits
+        </label>
+        <label style="display:flex; align-items:center; gap:5px; font-size:12px;"
+               title="Every structure the detectors found and the gates refused">
+          <input type="checkbox" id="bot-show-rejects"/> rejected setups
+        </label>
+        <button class="wbtn" id="bot-reload" title="Re-scan exported runs">Reload</button>
+      </div>
+      <div id="bot-run-detail" style="color:var(--muted); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
+      <div id="bot-summary" style="color:var(--muted); font-size:12px;">
+        Export a backtest with <code>python -m rcbot export</code>, then pick it above.
+      </div>
+      <div style="border:1px solid rgba(34,48,69,0.9); border-radius:5px; padding:8px;
+                  display:grid; grid-template-columns:auto auto auto 1fr auto auto; gap:7px;
+                  align-items:center;">
+        <select id="bot-review-mode" class="num" title="Choose the run-wide review queue">
+          <option value="trade">Trades</option>
+          <option value="near_miss">Near misses</option>
+        </select>
+        <button class="wbtn" id="bot-review-prev" title="Previous review item">Previous</button>
+        <button class="wbtn" id="bot-review-next" title="Next review item">Next</button>
+        <span id="bot-review-counter" style="font-size:12px; color:var(--muted);">0 of 0</span>
+        <button class="wbtn" id="bot-review-before" title="Load one minute before the setup">Before</button>
+        <button class="wbtn" id="bot-review-after" title="Load after the trade or near miss">After</button>
+        <div id="bot-review-detail" style="grid-column:1 / -1; font-size:12px; line-height:1.45;
+                                          color:var(--muted);">
+          Pick a bot run to start reviewing.
+        </div>
+        <textarea id="bot-review-note" rows="3" disabled
+                  placeholder="Human review: what was good, bad, late, avoidable, or worth changing?"
+                  style="grid-column:1 / -2; width:100%; resize:vertical; box-sizing:border-box;
+                         background:var(--panel2); color:var(--text); border:1px solid var(--border);
+                         border-radius:4px; padding:7px;"></textarea>
+        <button class="wbtn" id="bot-review-save" disabled>Save</button>
+        <span id="bot-review-status" style="grid-column:1 / -1; min-height:14px;
+                                            font-size:11px; color:var(--muted);"></span>
+      </div>
+      <div style="flex:1 1 auto; min-height:0; overflow:auto;">
+        <table class="posTable">
+          <thead>
+            <tr>
+              <th>Time (ET)</th>
+              <th>What</th>
+              <th>Detector</th>
+              <th>Grade</th>
+              <th>Size</th>
+              <th>Entry</th>
+              <th>Stop</th>
+              <th>Exit</th>
+              <th>R</th>
+              <th>P&amp;L</th>
+              <th>Blocked by</th>
+            </tr>
+          </thead>
+          <tbody id="bot-body"></tbody>
+        </table>
+        <div class="posEmpty" id="bot-empty" style="display:none;">
+          Nothing from the bot on this session.
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/** Trades first, then rejected setups: the trades are few and the rejects are the long tail. */
+function renderBotWindow(){
+  const body = $('bot-body');
+  const empty = $('bot-empty');
+  const summary = $('bot-summary');
+  if (!body || !empty) return;
+  renderBotReviewPanel();
+
+  if (!botRun){
+    body.innerHTML = '';
+    empty.style.display = 'none';
+    if (summary) summary.textContent =
+      'Export a backtest with `python -m rcbot export`, then pick it above.';
+    return;
+  }
+
+  const trades = botSession?.trades || [];
+  const cands = botSession?.candidates || [];
+  const rejects = cands.filter(c => c.outcome !== 'emitted');
+  const pnl = trades.reduce((a, t) => a + (Number(t.pnl) || 0), 0);
+
+  if (summary){
+    summary.innerHTML = botSession?.present
+      ? `${trades.length} trade(s), P&amp;L <span class="${pnl >= 0 ? 'posUp' : 'posDn'}">${pnl.toFixed(2)}</span>`
+        + ` &middot; ${cands.length} structures found, ${rejects.length} refused by the gates`
+        + ` &middot; <span style="opacity:0.75;">click a row to rewind there</span>`
+      : 'This run has nothing for this symbol and day.';
+  }
+
+  const rows = [];
+  const byId = new Map(cands.map(c => [c.candidate_id, c]));
+
+  if (botShowFills){
+    for (const t of trades){
+      const c = byId.get(t.candidate_id);
+      const r = Number(t.realized_r);
+      const p = Number(t.pnl) || 0;
+      const sh = Number(t.shares);
+      // Completed trades show where they actually got out; target_px is only the plan.
+      const exit = Number(t.exit_px ?? t.target_px);
+      rows.push(`
+        <tr class="botRow" data-ts="${c ? String(c.ts_ns) : ''}"
+            data-candidate-id="${_escHtml(t.candidate_id || '')}">
+          <td>${c ? nsToEtHms(c.ts_ns) : ''}</td>
+          <td><span class="posUp">TRADE</span> ${_escHtml(t.reason || '')}</td>
+          <td>${_escHtml(t.detector || '')}</td>
+          <td>${_escHtml(t.grade || '')}</td>
+          <td>${Number.isFinite(sh) ? String(Math.trunc(sh)) : ''}</td>
+          <td>${Number(t.trigger_px).toFixed(2)}</td>
+          <td>${Number(t.stop_px).toFixed(2)}</td>
+          <td>${Number.isFinite(exit) ? exit.toFixed(2) : ''}</td>
+          <td>${Number.isFinite(r) ? r.toFixed(2) : ''}</td>
+          <td><span class="${p >= 0 ? 'posUp' : 'posDn'}">${p.toFixed(2)}</span></td>
+          <td></td>
+        </tr>
+      `);
+    }
+  }
+
+  if (botShowRejects){
+    for (const c of rejects){
+      const factors = _botCandidateFactors(c);
+      const nearMiss = c.near_miss === true || (
+        factors.length >= 1 && factors.length <= 2
+        && !trades.some(t => t.candidate_id === c.candidate_id)
+      );
+      rows.push(`
+        <tr class="botRow" data-ts="${String(c.ts_ns)}"
+            data-candidate-id="${_escHtml(c.candidate_id || '')}" style="opacity:0.72;">
+          <td>${nsToEtHms(c.ts_ns)}</td>
+          <td>${nearMiss ? '<span style="color:var(--warn);">NEAR MISS</span>' : 'refused'}</td>
+          <td>${_escHtml(c.detector || '')}</td>
+          <td>${_escHtml(c.grade || '')}</td>
+          <td></td>
+          <td>${Number(c.trigger_px).toFixed(2)}</td>
+          <td>${Number(c.stop_px).toFixed(2)}</td>
+          <td>${Number(c.target_px).toFixed(2)}</td>
+          <td></td>
+          <td></td>
+          <td style="color:var(--muted);">${_escHtml((factors.length ? factors : c.failed_gates || []).join(', '))}</td>
+        </tr>
+      `);
+    }
+  }
+
+  body.innerHTML = rows.join('');
+  empty.style.display = rows.length ? 'none' : '';
+}
+
+/**
+ * Reloads the session a minute before the structure so it can be watched forming, rather
+ * than dropping the playhead on the trigger where the setup is already over.
+ */
+function botSeekTo(tsNs){
+  const ns = Number(tsNs);
+  if (!Number.isFinite(ns) || ns <= 0) return;
+  const tsEl = $('ts');
+  if (!tsEl) return;
+  tsEl.value = nsToEt(ns - 60e9);  // nsToEt yields "YYYY-MM-DD HH:MM:SS", what /api/snapshot wants
+  stopStream();
+  isPaused = true;
+  _syncPlayBtn();
+  try { loadSnapshot(); } catch (e) { console.warn('bot seek failed', e); }
+}
+
+let botRunsById = new Map();
+
+/**
+ * Splits a run title ("2026-08-14 16:10 · name · 96 sessions · range · param=… · param=…") into a
+ * short dropdown label (when + name + result) and the remaining detail for the line below it.
+ */
+function _botRunLabel(r){
+  const parts = String(r?.title || r?.run_id || '').split(' · ').map(x=>x.trim()).filter(Boolean);
+  const head = parts.slice(0, 2).join(' · ') || String(r?.run_id || '');
+  const pnl = Number(r?.pnl);
+  const res = `${Number(r?.trades) || 0} trades, ${Number.isFinite(pnl) ? (pnl >= 0 ? '+' : '') + pnl.toFixed(2) : '—'}`;
+  return {
+    short: `${head} — ${res}${r?.stressed ? ' [stressed]' : ''}`,
+    detail: parts.slice(2).join(' · '),
+  };
+}
+
+function _renderBotRunDetail(){
+  const el = $('bot-run-detail');
+  if (!el) return;
+  const r = botRunsById.get($('bot-run')?.value || '');
+  el.textContent = r ? (_botRunLabel(r).detail || r.run_id) : '';
+  el.title = r ? String(r.title || r.run_id) : '';
+}
+
+async function initBotWindow(){
+  const sel = $('bot-run');
+  const reload = $('bot-reload');
+  const fills = $('bot-show-fills');
+  const rejects = $('bot-show-rejects');
+  const reviewMode = $('bot-review-mode');
+  const reviewNote = $('bot-review-note');
+
+  async function scan(){
+    if (!sel) return;
+    try {
+      const resp = await fetch('/api/botruns');
+      const data = await resp.json();
+      const runs = data.runs || [];
+      const keep = sel.value;
+      botRunsById = new Map(runs.map(r => [r.run_id, r]));
+      sel.innerHTML = `<option value="">(no bot run)</option>` + runs.map(r => {
+        const { short } = _botRunLabel(r);
+        return `<option value="${_escHtml(r.run_id)}" title="${_escHtml(r.title || r.run_id)}">${_escHtml(short)}</option>`;
+      }).join('');
+      if (keep && runs.some(r => r.run_id === keep)) sel.value = keep;
+      _renderBotRunDetail();
+      if (!runs.length) setStatus('No exported bot runs found (run: python -m rcbot export)');
+    } catch (e) {
+      console.warn('botruns scan failed', e);
+    }
+  }
+
+  sel?.addEventListener('change', async () => {
+    _renderBotRunDetail();
+    if (!(await saveBotReview())){
+      sel.value = botRun || '';
+      return;
+    }
+    botRun = sel.value || null;
+    await loadBotReviewQueue();
+    const item = _botReviewCurrent();
+    if (item) await openBotReviewItem(item, 'before');
+    else await loadBotSession();
+  });
+  reload?.addEventListener('click', (e) => { e.preventDefault(); scan(); });
+  // Both toggles govern the chart and the table together; a session has ~100 rejected
+  // structures and hiding them in one place but not the other is just confusing.
+  fills?.addEventListener('change', () => {
+    botShowFills = !!fills.checked;
+    refreshBotMarkers();
+    renderBotWindow();
+  });
+  rejects?.addEventListener('change', () => {
+    botShowRejects = !!rejects.checked;
+    refreshBotMarkers();
+    renderBotWindow();
+  });
+
+  reviewMode?.addEventListener('change', async () => {
+    const requested = reviewMode.value === 'near_miss' ? 'near_miss' : 'trade';
+    if (!(await saveBotReview())){
+      reviewMode.value = botReviewMode;
+      return;
+    }
+    botReviewMode = requested;
+    botReviewIndex = 0;
+    botReviewDirty = false;
+    renderBotReviewPanel();
+    const item = _botReviewCurrent();
+    if (item) await openBotReviewItem(item, 'before');
+  });
+  reviewNote?.addEventListener('input', () => {
+    botReviewDirty = true;
+    const status = $('bot-review-status');
+    if (status) status.textContent = 'Unsaved';
+    renderBotReviewPanel();
+  });
+  $('bot-review-save')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    await saveBotReview();
+  });
+  $('bot-review-prev')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    await navigateBotReview(-1);
+  });
+  $('bot-review-next')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    await navigateBotReview(1);
+  });
+  $('bot-review-before')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    if (await saveBotReview()) await openBotReviewItem(_botReviewCurrent(), 'before');
+  });
+  $('bot-review-after')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    if (await saveBotReview()) await openBotReviewItem(_botReviewCurrent(), 'after');
+  });
+
+  $('bot-body')?.addEventListener('click', async (e) => {
+    const tr = e.target?.closest?.('tr.botRow');
+    if (!tr) return;
+    const selected = tr.dataset.candidateId
+      ? await selectBotReviewCandidate(tr.dataset.candidateId, true)
+      : false;
+    if (!selected && tr.dataset.ts) botSeekTo(tr.dataset.ts);
+  });
+
+  await scan();
+  renderBotWindow();
+}
+
 // ---------------- Trading History (fills) ----------------
 function makeHistoryHtml(){
   return `
@@ -3919,10 +5544,12 @@ function renderHistory(){
   const empty = $('hist-empty');
   if (!body || !empty) return;
   const rows = [];
+  const pnlHidden = (typeof _hidePnl === 'function') && _hidePnl();
   for (const f of fills){
     const t = f.ts_ns ? nsToEt(f.ts_ns) : '';
     const cls = (f.realized != null && Number.isFinite(f.realized)) ? (f.realized >= 0 ? 'posUp' : 'posDn') : '';
-    const rp = (f.realized != null && Number.isFinite(f.realized)) ? `<span class="${cls}">${Number(f.realized).toFixed(2)}</span>` : '';
+    let rp = (f.realized != null && Number.isFinite(f.realized)) ? `<span class="${cls}">${Number(f.realized).toFixed(2)}</span>` : '';
+    if (pnlHidden && rp) rp = `<span style="color:var(--muted);">•••</span>`;
     rows.push(`
       <tr>
         <td>${t}</td>
@@ -4182,6 +5809,11 @@ function _recordFill(order, price, fillQty, ts_ns){
   order.status = rem === 0 ? 'filled' : 'partial';
   orders.set(order.id, order);
   _scheduleTradingRender();
+  // Journal + chart markers. typeof-guarded: this function also runs inside the test sandbox,
+  // which loads it without the practice/marker modules.
+  try { if (typeof _practicePostFill === 'function') _practicePostFill(fill); } catch {}
+  try { if (typeof refreshBotMarkers === 'function') refreshBotMarkers(); } catch {}
+  try { if (typeof _notifyFill === 'function') _notifyFill(order, fill); } catch {}
   return qty;
 }
 
@@ -4219,7 +5851,7 @@ function maybeTriggerStopsFromTrade(tr){
         o.status = 'rejected';
         orders.set(o.id, o);
         renderOpenOrders();
-        setStatus(`Rejected ${o.id}: ${chk.reason || 'buying power exceeded'}`);
+        setErr(`Rejected ${o.id}: ${chk.reason || 'buying power exceeded'}`);
         continue;
       }
     }
@@ -4231,7 +5863,7 @@ function maybeTriggerStopsFromTrade(tr){
         o.status = 'rejected';
         orders.set(o.id, o);
         renderOpenOrders();
-        setStatus(`Rejected ${o.id}: shorting disabled`);
+        setErr(`Rejected ${o.id}: shorting disabled`);
         continue;
       }
     }
@@ -4450,6 +6082,11 @@ function placeOrder({symbol, side, type, qty, limitPx, stopPx, route, tif, displ
   if ((t === 'LMT' || t === 'STOPLMT') && (!Number.isFinite(lim) || lim == null || lim <= 0)) { setErr('Order: invalid limit price'); return null; }
   if ((t === 'STOP' || t === 'STOPLMT') && (!Number.isFinite(stp) || stp == null || stp <= 0)) { setErr('Order: invalid stop price'); return null; }
 
+  if (typeof _dailyLossLockout === 'function') {
+    const lock = _dailyLossLockout(sym, s, q);
+    if (lock) { setErr(`Order: ${lock}`); return null; }
+  }
+
   if (s === 'BUY') {
     const chk = _wouldExceedBuyingPowerOnBuy({ symbol: sym, qty: q, type: t, limitPx: lim, stopPx: stp });
     if (!chk.ok) { setErr(`Order: ${chk.reason || 'buying power exceeded'}`); return null; }
@@ -4608,6 +6245,7 @@ function resetTradingToTime(ts_ns){
   renderPositions();
   renderHistory();
   renderOpenOrders();
+  try { if (typeof refreshBotMarkers === 'function') refreshBotMarkers(); } catch {}
 }
 
 function makeChartHtml(chartId){
@@ -4622,7 +6260,7 @@ function makeChartHtml(chartId){
         <button class="wbtn tfBtn" data-tf="10s" style="padding:4px 8px;">10s</button>
         <button class="wbtn tfBtn" data-tf="1m" style="padding:4px 8px;">1m</button>
         <button class="wbtn tfBtn" data-tf="5m" style="padding:4px 8px;">5m</button>
-        <button class="wbtn indGear" title="Indicator settings" style="padding:4px 8px;">⚙</button>
+        <button class="wbtn indGear" title="Indicator settings" aria-label="Indicator settings" style="padding:4px 8px;">⚙</button>
       </div>
       <div class="indPanel" style="display:none; position:absolute; left:10px; top:52px; z-index:6; width:260px; padding:10px; border:1px solid var(--grid); border-radius:10px; background: rgba(15,23,35,0.95);">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
@@ -4737,8 +6375,8 @@ function createChartWindow(tf){
     tf: tf,
     candles: [],
     sse: null,
-    // lightweight redraw throttle
-    _raf: 0,
+    // lightweight redraw throttle: one frame handle (_requestFrame) at a time
+    _redraw: null,
     liveBucket: null, // current in-progress TF bucket (all timeframes)
     pendingCandles: new Map(), // t -> candle (buffered until complete so we don't leak future OHLC)
     loadingMore: false,
@@ -4747,8 +6385,10 @@ function createChartWindow(tf){
     // Zoom/scroll behavior:
     // - We only auto-fit on initial snapshot load (otherwise setData causes periodic zoom-outs).
     _fitNext: true,
-    // Used to preserve the user's view when we prepend history (loadMoreHistory).
-    _lastSetDataLen: null,
+    // Time range currently held by the candlestick series. First bar: preserves the user's view
+    // when history is prepended (loadMoreHistory). Last bar: where tvUpdateLast resumes appending.
+    _tvSeriesFirstT: null,
+    _tvSeriesLastT: null,
   };
   charts.set(id, chart);
 
@@ -4893,6 +6533,367 @@ function upsertCandle(chart, c){
   _scheduleRedraw(chart);
 }
 
+// ---------------- Practice sessions, blind days, next-setup ----------------
+//
+// A practice session is one sitting: every fill/load/tag is journaled server-side
+// (practicesessions/<id>/events.jsonl) so results survive refreshes; ending it returns combined
+// stats across every ticker traded, plus a comparison against the bot's detected setups.
+// A blind day is a server-picked random session behind an alias symbol and a shifted clock:
+// this page never receives the real ticker or date.
+
+const PRACTICE_TAGS = ['micro-pb','new-high','hod-break','vwap','dip-buy','abcd','fomo','chase'];
+let practiceSession = null;      // {id, startedAt}
+let blindMode = false;
+let blindAlias = null;
+let showMyTradeMarkers = true;
+let practiceFillsPosted = 0;
+let practiceLastSummary = null;
+
+function _practicePost(events){
+  if (!practiceSession || !Array.isArray(events) || !events.length) return;
+  try {
+    fetch('/api/practice/event', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      keepalive: true, // a fill right before a tab close must still reach the journal
+      body: JSON.stringify({session: practiceSession.id, events}),
+    }).catch(()=>{});
+  } catch {}
+}
+
+function _practicePostFill(fill){
+  if (!practiceSession || !fill) return;
+  practiceFillsPosted += 1;
+  _practicePost([{
+    type: 'fill',
+    ts_ns: (fill.ts_ns == null) ? null : Number(fill.ts_ns),
+    symbol: fill.symbol,
+    side: fill.side,
+    qty: fill.qty,
+    price: fill.price,
+    fee: fill.fee,
+    realized: fill.realized,
+    order_id: fill.orderId,
+    blind: !!blindMode,
+  }]);
+  try { renderPracticeWindow(); } catch {}
+}
+
+async function startPracticeSession(){
+  if (practiceSession) return practiceSession;
+  const resp = await fetch('/api/practice/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+  });
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data?.session_id){
+    setErr(`Practice session failed to start: ${data?.detail ?? resp.status}`);
+    return null;
+  }
+  practiceSession = {id: data.session_id, startedAt: Date.now()};
+  practiceFillsPosted = 0;
+  practiceLastSummary = null;
+  // Record whatever is already on screen so the journal knows which day the first fills belong to.
+  const sym = $('symbol')?.value?.trim?.();
+  const day = $('day')?.value?.trim?.();
+  if (sym && day) _practicePost([{type: 'load', symbol: sym, day, blind: !!blindMode}]);
+  setStatus(`Practice session started (${practiceSession.id})`);
+  renderPracticeWindow();
+  return practiceSession;
+}
+
+async function endPracticeSession(){
+  if (!practiceSession) return;
+  const sid = practiceSession.id;
+  setStatus('Ending practice session…');
+  const resp = await fetch('/api/practice/end', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({session: sid}),
+  });
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data){
+    setErr(`Practice end failed: ${data?.detail ?? resp.status}`);
+    return;
+  }
+  practiceSession = null;
+  practiceLastSummary = data;
+  setStatus(`Practice session ${sid} ended`);
+  if (blindMode) await exitBlindDay(false); // summary already contains the reveal
+  renderPracticeWindow();
+  try { spawnWindowInPage('practice'); } catch {}
+}
+
+function _fmtUsd(v){
+  if (v == null || !Number.isFinite(Number(v))) return '—';
+  const n = Number(v);
+  const cls = n > 0 ? 'posUp' : (n < 0 ? 'posDn' : '');
+  return `<span class="${cls}">${n.toFixed(2)}</span>`;
+}
+
+function _equitySparkline(curve){
+  const vals = (curve || []).map(Number).filter(Number.isFinite);
+  if (vals.length < 2) return '';
+  const lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  const span = Math.max(1e-9, hi - lo);
+  const w = 320, h = 48;
+  const pts = vals.map((v, i)=>
+    `${(i / (vals.length - 1) * w).toFixed(1)},${(h - ((v - lo) / span) * h).toFixed(1)}`
+  ).join(' ');
+  const zeroY = (h - ((0 - lo) / span) * h).toFixed(1);
+  const last = vals[vals.length - 1];
+  return `<svg width="${w}" height="${h}" style="display:block; margin:6px 0;">
+    <line x1="0" y1="${zeroY}" x2="${w}" y2="${zeroY}" stroke="rgba(140,150,165,0.4)" stroke-dasharray="3,3"/>
+    <polyline points="${pts}" fill="none" stroke="${last >= 0 ? '#26a69a' : '#ef5350'}" stroke-width="2"/>
+  </svg>`;
+}
+
+function _renderPracticeSummary(s){
+  if (!s || !s.totals) return '<div class="hint">No summary yet.</div>';
+  const t = s.totals, d = s.discipline || {};
+  const rows = [];
+  rows.push(`<div style="font-weight:900; color:var(--fg); margin-bottom:4px;">Session result</div>`);
+  rows.push(`<table class="posTable"><tbody>`);
+  const kv = (k, v)=>`<tr><td style="color:var(--muted);">${k}</td><td>${v}</td></tr>`;
+  rows.push(kv('Net P&amp;L', _fmtUsd(t.net)));
+  rows.push(kv('Trades (closed)', `${t.trades ?? 0} (${t.closed ?? 0})`));
+  rows.push(kv('Win rate', t.win_rate == null ? '—' : `${(t.win_rate * 100).toFixed(0)}% (${t.wins}W / ${t.losses}L / ${t.scratches}S)`));
+  rows.push(kv('Profit factor', t.profit_factor ?? '—'));
+  rows.push(kv('Avg win / avg loss', `${t.avg_win ?? '—'} / ${t.avg_loss ?? '—'}`));
+  rows.push(kv('Largest win / loss', `${t.largest_win ?? '—'} / ${t.largest_loss ?? '—'}`));
+  rows.push(kv('Fees', t.fees ?? '—'));
+  rows.push(kv('Revenge trades', d.revenge_trades ?? 0));
+  rows.push(kv('Avg hold win / loss', `${d.avg_hold_win_s ?? '—'}s / ${d.avg_hold_loss_s ?? '—'}s`));
+  rows.push(kv('Max consecutive losses', d.max_consecutive_losses ?? 0));
+  if (t.open_at_end) rows.push(kv('Open at end', `<span class="posDn">${t.open_at_end} trade(s) never closed</span>`));
+  rows.push(`</tbody></table>`);
+  rows.push(_equitySparkline(s.equity_curve));
+
+  const reveals = s.blind_reveals || [];
+  if (reveals.length){
+    rows.push(`<div style="font-weight:900; color:var(--warn); margin:8px 0 4px;">Blind reveal</div>`);
+    for (const r of reveals){
+      rows.push(`<div class="hint">${_escHtml(r.alias)} was <b>${_escHtml(r.symbol)}</b> on ${_escHtml(r.day)}</div>`);
+    }
+  }
+
+  const perSym = s.per_symbol || {};
+  const symKeys = Object.keys(perSym);
+  if (symKeys.length > 1){
+    rows.push(`<div style="font-weight:900; color:var(--fg); margin:8px 0 4px;">Per symbol</div>`);
+    rows.push(`<table class="posTable"><thead><tr><th>Sym</th><th>Trades</th><th>Win%</th><th>Net</th></tr></thead><tbody>`);
+    for (const k of symKeys){
+      const a = perSym[k];
+      rows.push(`<tr><td>${_escHtml(k)}</td><td>${a.trades}</td><td>${a.win_rate == null ? '—' : (a.win_rate*100).toFixed(0)+'%'}</td><td>${_fmtUsd(a.net)}</td></tr>`);
+    }
+    rows.push(`</tbody></table>`);
+  }
+
+  const perTag = s.per_tag || {};
+  const tagKeys = Object.keys(perTag);
+  if (tagKeys.length){
+    rows.push(`<div style="font-weight:900; color:var(--fg); margin:8px 0 4px;">Per setup tag</div>`);
+    rows.push(`<table class="posTable"><thead><tr><th>Tag</th><th>Trades</th><th>Win%</th><th>Net</th></tr></thead><tbody>`);
+    for (const k of tagKeys){
+      const a = perTag[k];
+      rows.push(`<tr><td>${_escHtml(k)}</td><td>${a.trades}</td><td>${a.win_rate == null ? '—' : (a.win_rate*100).toFixed(0)+'%'}</td><td>${_fmtUsd(a.net)}</td></tr>`);
+    }
+    rows.push(`</tbody></table>`);
+  }
+
+  const coach = s.coach || [];
+  if (coach.length){
+    rows.push(`<div style="font-weight:900; color:var(--fg); margin:8px 0 4px;">Coach (vs bot setups)</div>`);
+    for (const c of coach){
+      const delay = (c.avg_entry_delay_s == null) ? '' : `, avg entry ${c.avg_entry_delay_s >= 0 ? '+' : ''}${c.avg_entry_delay_s}s vs trigger`;
+      rows.push(`<div class="hint">${_escHtml(c.symbol)} ${_escHtml(c.day)}: took ${c.setups_taken}/${c.setups_detected} detected setups, ${c.off_script_entries} off-script entr${c.off_script_entries === 1 ? 'y' : 'ies'}${delay}</div>`);
+    }
+  }
+  return rows.join('');
+}
+
+function makePracticeHtml(){
+  const tagBtns = PRACTICE_TAGS.map(t=>`<button class="wbtn pracTag" data-tag="${t}">${t}</button>`).join('');
+  return `
+    <div style="display:flex; flex-direction:column; gap:8px; height:100%; min-height:0; overflow:auto;">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <button class="wbtn" id="prac-start">Start Session</button>
+        <button class="wbtn" id="prac-end">End Session</button>
+        <div class="hint" id="prac-status"></div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <label class="hint" style="display:flex; align-items:center; gap:6px;">
+          <input type="checkbox" id="prac-show-mine" checked/> My trades on charts
+        </label>
+        <div class="hint" id="prac-live"></div>
+      </div>
+      <div>
+        <div class="hint" style="font-weight:800; margin-bottom:4px;">Tag last trade</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">${tagBtns}</div>
+        <div style="display:flex; gap:6px; margin-top:6px;">
+          <input id="prac-tag-custom" class="num" placeholder="custom tag" style="width:140px;"/>
+          <button class="wbtn" id="prac-tag-apply">Tag</button>
+        </div>
+      </div>
+      <div id="prac-summary" style="flex:1 1 auto; min-height:0; overflow:auto;"></div>
+    </div>
+  `;
+}
+
+function renderPracticeWindow(){
+  const status = $('prac-status');
+  const live = $('prac-live');
+  const summary = $('prac-summary');
+  const startBtn = $('prac-start');
+  const endBtn = $('prac-end');
+  if (!status) return;
+  if (practiceSession){
+    const mins = Math.floor((Date.now() - practiceSession.startedAt) / 60000);
+    status.textContent = `${practiceSession.id} · ${mins}m${blindMode ? ' · BLIND ' + (blindAlias || '') : ''}`;
+  } else {
+    status.textContent = 'No active session';
+  }
+  if (startBtn) startBtn.disabled = !!practiceSession;
+  if (endBtn) endBtn.disabled = !practiceSession;
+  if (live){
+    const realized = (typeof _dayRealizedTotal === 'function') ? _dayRealizedTotal() : 0;
+    live.innerHTML = practiceSession
+      ? `Fills: ${practiceFillsPosted} · Realized: ${_hidePnl() ? '•••' : _fmtUsd(realized)}`
+      : '';
+  }
+  if (summary) summary.innerHTML = practiceLastSummary ? _renderPracticeSummary(practiceLastSummary) : '';
+}
+
+function _applyPracticeTag(tag){
+  const t = String(tag || '').trim().slice(0, 40);
+  if (!t) return;
+  if (!practiceSession){ setErr('Start a practice session before tagging.'); return; }
+  const lastFill = fills.length ? fills[fills.length - 1] : null;
+  if (!lastFill){ setErr('No fills to tag yet.'); return; }
+  _practicePost([{type: 'tag', ts_ns: Number(lastFill.ts_ns), symbol: lastFill.symbol, tag: t}]);
+  setStatus(`Tagged last trade: ${t}`);
+}
+
+function initPracticeWindow(){
+  $('prac-start')?.addEventListener('click', (e)=>{ e.preventDefault(); startPracticeSession(); });
+  $('prac-end')?.addEventListener('click', (e)=>{ e.preventDefault(); endPracticeSession(); });
+  document.querySelectorAll('.pracTag').forEach(b=>{
+    b.addEventListener('click', (e)=>{ e.preventDefault(); _applyPracticeTag(b.getAttribute('data-tag')); });
+  });
+  $('prac-tag-apply')?.addEventListener('click', (e)=>{
+    e.preventDefault();
+    _applyPracticeTag($('prac-tag-custom')?.value);
+    const inp = $('prac-tag-custom');
+    if (inp) inp.value = '';
+  });
+  const mine = $('prac-show-mine');
+  mine?.addEventListener('change', ()=>{
+    showMyTradeMarkers = !!mine.checked;
+    try { refreshBotMarkers(); } catch {}
+  });
+  renderPracticeWindow();
+}
+
+// ---------------- Blind mode ----------------
+//
+// The inputs get locked while blind, and Load/Skip-to-End are disabled: with only Play, Pause and
+// Next Setup available the replay clock can only move FORWARD, so a bad entry cannot be quietly
+// rewound and untaken. (The server would honor a rewind; the lockout is the training discipline.)
+
+function _setBlindUiLocks(on){
+  for (const id of ['symbol', 'day', 'tsTime']){
+    const el = $(id);
+    if (el) el.readOnly = on;
+  }
+  const cat = $('catalog'); if (cat) cat.disabled = on;
+  for (const id of ['skip-end', 'load']){
+    const el = $(id);
+    if (el) el.disabled = on;
+  }
+  const b = $('blind-day');
+  if (b) b.textContent = on ? 'Exit Blind' : 'Blind Day';
+  const tl = $('timeline'); if (tl) tl.title = on ? 'Blind mode: drag forward only' : '';
+  _syncPlayBtn();
+}
+
+async function startBlindDay(){
+  stopStream();
+  isPaused = true;
+  _syncPlayBtn();
+  setErr('');
+  setStatus('Picking a blind day…');
+  const resp = await fetch('/api/blind/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+  });
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data?.alias){
+    setErr(`Blind start failed: ${data?.detail ?? resp.status}`);
+    setStatus('');
+    return;
+  }
+  blindMode = true;
+  blindAlias = data.alias;
+  $('symbol').value = data.alias;
+  $('day').value = data.day;
+  $('ts').value = data.ts;
+  _setBlindUiLocks(true);
+  if (!practiceSession) await startPracticeSession();
+  await doLoad(true);
+  setStatus(`Blind day loaded as ${data.alias}. Play when ready.`);
+  renderPracticeWindow();
+}
+
+async function exitBlindDay(reveal = true){
+  if (reveal && blindAlias){
+    try {
+      const resp = await fetch('/api/blind/reveal', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({alias: blindAlias}),
+      });
+      const data = await resp.json().catch(()=>null);
+      if (resp.ok && data?.symbol) setStatus(`Blind reveal: ${blindAlias} was ${data.symbol} on ${data.day}`);
+    } catch {}
+  }
+  blindMode = false;
+  blindAlias = null;
+  _setBlindUiLocks(false);
+  renderPracticeWindow();
+}
+
+// ---------------- Next setup (skip dead time between detected setups) ----------------
+
+const NEXT_SETUP_LEAD_NS = 90e9; // land ~90s early: enough context to read the tape, not to idle
+
+async function doNextSetup(){
+  const symbol = $('symbol').value.trim();
+  const day = $('day').value.trim();
+  const after = (playheadNs ?? loadedStartNs);
+  if (!symbol || !day || after == null){ setErr('Load a session before jumping to the next setup.'); return; }
+  const wasPlaying = !isPaused;
+  setStatus('Finding next setup…');
+  const resp = await fetch(
+    `/api/next_setup?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&after_ts_ns=${encodeURIComponent(after)}`
+  );
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data){
+    setErr(`Next setup failed: ${data?.detail ?? resp.status}`);
+    setStatus('');
+    return;
+  }
+  if (!data.found){
+    setStatus(data.detail || 'No more setups detected after this point.');
+    return;
+  }
+  // Never land past the setup, and never rewind (the candidate is strictly after `after`).
+  const target = Math.max(Number(after), Number(data.ts_ns) - NEXT_SETUP_LEAD_NS);
+  stopStream();
+  isPaused = true;
+  _syncPlayBtn();
+  $('ts').value = nsToEt(target);
+  await doLoad(true);
+  const inS = Math.max(0, Math.round((Number(data.ts_ns) - target) / 1e9));
+  setStatus(`Next setup (${data.detector ?? 'setup'}${data.grade ? ', ' + data.grade : ''}) in ~${inS}s · ${data.remaining} left`);
+  if (wasPlaying) await doPlay(true);
+}
+
 // ---------------- Replay wiring ----------------
 // Monotonic token: a slow earlier response must never overwrite state written by a newer load.
 let _snapshotLoadToken = 0;
@@ -4908,11 +6909,13 @@ async function loadSnapshot(){
   lastTrade = null;
   // Use 1s as the authoritative playhead bucket; each chart has its own TF selector.
   const resp = await fetch(`/api/snapshot?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&ts=${encodeURIComponent(ts)}&tf=1s`);
-  const data = await resp.json();
+  // An unhandled server exception returns a plain-text body, so resp.json() rejects and the whole
+  // load used to blow up as an uncaught promise error instead of showing the failure.
+  const data = await resp.json().catch(()=>null);
   if (myToken !== _snapshotLoadToken) return null; // superseded by a newer load
-  if (!resp.ok){
-    const detail = data?.detail || 'Failed to load snapshot';
-    setErr(detail);
+  if (!resp.ok || !data){
+    const detail = (data && data.detail) ? data.detail : `Failed to load snapshot (HTTP ${resp.status})`;
+    setErr(typeof detail === 'string' ? detail : JSON.stringify(detail));
     setStatus('');
     return null;
   }
@@ -4967,25 +6970,47 @@ async function loadSnapshot(){
   loadedStartNs = data.ts_effective;
   // Reset playhead + tape monotonic guard at snapshot time (prevents rewinds on resume).
   playheadNs = loadedStartNs;
-  setNow(playheadNs ? `Now: ${nsToEt(playheadNs)} ET` : '');
+  setNow(playheadNs || null);
   resetTapeMonotonic(playheadNs);
   // If user "rewound" by loading an earlier snapshot, prune trading state to match.
   try { resetTradingToTime(playheadNs); } catch {}
   // Revealed headlines must be pruned too. They were only ever appended, so after a rewind the
   // 3pm halt headline stayed on screen while the tape replayed the morning.
   try { resetNewsToTime(playheadNs); } catch {}
+  // Pull the bot overlay for whatever session was just loaded. Deliberately not awaited:
+  // the snapshot should render immediately and the markers can arrive a moment later.
+  try { loadBotSession(); } catch {}
   // Ensure trading UI reflects the reset state (renderL2 no longer triggers these).
   try { renderPositions(); } catch {}
   try { renderOpenOrders(); } catch {}
   try { renderHistory(); } catch {}
-  // update all charts
-  for (const ch of charts.values()){
-    await loadChartSnapshot(ch);
-  }
+  // Reload every chart concurrently, and isolate each one.
+  //
+  // This used to be a sequential `for (...) await loadChartSnapshot(ch)`. Two consequences: the
+  // first chart that threw (a failed fetch, a non-JSON body, a null DOM node) aborted the loop, so
+  // every chart after it silently kept the PREVIOUS time's candles while the book and tape moved to
+  // the new one -- the "charts not synced" symptom. And because the whole thing rejected, the
+  // rejection escaped through doLoad()'s un-awaited click handler as an uncaught promise error.
+  const chartsAtStart = Array.from(charts.values());
+  const results = await Promise.allSettled(chartsAtStart.map(ch => loadChartSnapshot(ch)));
+  if (myToken !== _snapshotLoadToken) return null; // a newer load superseded us while awaiting
+  results.forEach((r, i) => {
+    if (r.status === 'rejected') {
+      const ch = chartsAtStart[i];
+      console.error(`chart ${ch?.id} failed to load`, r.reason);
+      setErr(`Chart ${ch?.id ?? ''} failed to load: ${r.reason?.message ?? r.reason}`);
+      _clearChartData(ch);
+    }
+  });
   // Seed higher-TF live candles using snapshot trades so initial H/L/C reflect "so far" (not future).
+  // Only charts still registered are touched: one may have been closed while we were awaiting.
   for (const tr of (data.trades || [])) {
     for (const ch of charts.values()) {
-      updateChartFromTrade(ch, Number(tr.ts_event), Number(tr.price), Number(tr.size));
+      try {
+        updateChartFromTrade(ch, Number(tr.ts_event), Number(tr.price), Number(tr.size));
+      } catch (e) {
+        console.error(`seeding live candle failed for ${ch?.id}`, e);
+      }
     }
   }
   if (data.warning) setErr(String(data.warning));
@@ -5016,8 +7041,7 @@ function stopStream(){
   // Drop any SSE events that arrived but weren't flushed yet. Otherwise leftover book/trade
   // events from the stream we just closed get applied AFTER a pause/resume or a new snapshot
   // load (which resets the tape + monotonic guard), causing the book/tape/chart to desync.
-  if (_replayFlushRaf != null){ try { cancelAnimationFrame(_replayFlushRaf); } catch {} _replayFlushRaf = null; }
-  if (_replayFlushTimer != null){ try { clearTimeout(_replayFlushTimer); } catch {} _replayFlushTimer = null; }
+  if (_replayFlush){ _cancelFrame(_replayFlush); _replayFlush = null; }
   _pendingEvents = [];
   _pendingMaxTs = null;
   _droppedEvents = 0;
@@ -5079,6 +7103,7 @@ function startUnifiedStream(tsNs){
         setStatus('Paused (end of data)');
         stopStream();
         isPaused = true;
+        _syncPlayBtn();
       }
     };
     if (msg.type === 'batch' && Array.isArray(msg.items)){
@@ -5092,6 +7117,7 @@ function startUnifiedStream(tsNs){
     setErr('Stream error (check server logs).');
     stopStream();
     isPaused = true;
+    _syncPlayBtn();
   };
 }
 
@@ -5104,6 +7130,25 @@ function restartUnifiedStream(){
   startUnifiedStream(tsNs);
 }
 
+/**
+ * Drop every bar a chart is holding.
+ *
+ * A failed reload used to leave the previous time's candles on screen while the book, tape and
+ * playhead moved to the newly requested time, so the chart silently displayed one moment while the
+ * rest of the UI displayed another. An empty chart is honest; a stale one is not.
+ */
+function _clearChartData(chart){
+  if (!chart) return;
+  chart.candles = [];
+  chart.liveBucket = null;
+  chart.pendingCandles?.clear?.();
+  chart._tvNeedsSetData = true;
+  chart._tvSeriesFirstT = null;
+  chart._tvSeriesLastT = null;
+  chart.canLoadMore = true;
+  try { drawChart(chart); } catch { /* chart may be mid-teardown; nothing to draw */ }
+}
+
 async function loadChartSnapshot(chart){
   const symbol = $('symbol').value.trim();
   const day = $('day').value.trim();
@@ -5112,29 +7157,34 @@ async function loadChartSnapshot(chart){
   const barsByTf = { '1s': 900, '10s': 1200, '1m': 1200, '5m': 1200 };
   const bars = barsByTf[chart.tf] || 900;
   const resp = await fetch(`/api/candles_window?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&tf=${encodeURIComponent(chart.tf)}&end_ts_ns=${encodeURIComponent(tsNs)}&bars=${encodeURIComponent(bars)}`);
-  const data = await resp.json();
-  if (!resp.ok){
-    const detail = data?.detail || 'Failed to load chart';
-    setErr(detail);
-    // Fallback chart TF to 1s if higher-TF candles are unavailable (missing or empty parquet).
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data){
+    const detail = (data && data.detail) ? data.detail : 'Failed to load chart';
+    setErr(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    // Only fall back to 1s when this timeframe specifically has no data on disk. An out-of-range
+    // seek fails identically on every timeframe, so downgrading there just destroys the user's
+    // chosen timeframe (permanently, and independently per chart, which is how charts ended up
+    // showing different timeframes from one another).
     const d = String(detail).toLowerCase();
     if (chart.tf !== '1s' && (
       d.includes('missing parquet') ||
       d.includes('no ohlcv') ||
       d.includes('ohlcv parquet is empty') ||
-      d.includes('0 rows matched') ||
-      d.includes('selected time does not exist in data range')
+      d.includes('0 rows matched')
     )){
       chart.tf = '1s';
-      chart.win.querySelector('.wlabel').textContent = `Chart (1s)`;
+      const label = chart.win?.querySelector?.('.wlabel');
+      if (label) label.textContent = `Chart (1s)`;
       return await loadChartSnapshot(chart);
     }
+    _clearChartData(chart);
     return;
   }
   chart.pendingCandles?.clear?.();
   chart.canLoadMore = true;
   chart._fitNext = true;
-  chart._lastSetDataLen = null;
+  chart._tvSeriesFirstT = null;
+  chart._tvSeriesLastT = null;
   chart.candles = [];
   const candles = (data.candles || []).filter(c=>c && Number.isFinite(c.t));
   candles.sort((a,b)=>a.t-b.t);
@@ -5179,9 +7229,148 @@ async function doLoad(shouldBroadcast=true){
   const snap = await loadSnapshot();
   if (!snap) return;
   loadNews(); // fire-and-forget; news is optional and must not block replay
+  // Journal which (displayed) symbol/day this sitting is on, so per-day stats can be built.
+  try {
+    if (practiceSession) {
+      _practicePost([{type:'load', symbol:$('symbol').value.trim(), day:$('day').value.trim(), blind: !!blindMode}]);
+    }
+  } catch {}
   if (shouldBroadcast) {
     _broadcast({cmd:'load', symbol:$('symbol').value.trim(), day:$('day').value.trim(), ts:$('ts').value.trim(), speed:$('speed').value, playheadNs});
   }
+  _syncPlayBtn();
+  refreshTimelineBounds();
+}
+
+function _syncPlayBtn(){
+  const b = $('play');
+  if (!b) return;
+  b.textContent = isPaused ? '▶ Play' : '❚❚ Pause';
+  b.setAttribute('aria-label', isPaused ? 'Play' : 'Pause');
+  b.setAttribute('aria-pressed', isPaused ? 'false' : 'true');
+  b.classList.toggle('playing', !isPaused);
+  // Rewinding is off in blind mode: the lockout is the training discipline.
+  for (const id of ['jump-back1', 'jump-back5']) { const el = $(id); if (el) el.disabled = !!blindMode; }
+}
+
+function togglePlay(){
+  if (isPaused) return doPlay(true);
+  doPause(true);
+}
+
+// ---------------- Timeline + relative jumps ----------------
+let sessionBounds = null; // {key, startNs, endNs}
+let _timelineDragging = false;
+
+/**
+ * Earliest and latest times every open pane can render: the latest start and earliest end across
+ * the 1s book/tape feed and each chart timeframe (a 5m chart refuses a time in its last bucket).
+ */
+async function _fetchSessionBounds(symbol, day){
+  const tfs = Array.from(new Set(['1s', ..._distinctChartTfs()]));
+  const metas = await Promise.all(tfs.map(tf =>
+    fetch(`/api/metadata?symbol=${encodeURIComponent(symbol)}&day=${encodeURIComponent(day)}&tf=${encodeURIComponent(tf)}`)
+      .then(r => r.ok ? r.json() : null)
+      .catch(() => null)
+  ));
+  let startNs = null, endNs = null;
+  for (const meta of metas){
+    if (!meta) continue;  // no data on disk for that timeframe; loadChartSnapshot falls back to 1s
+    // seekable_end_ns is clamped to the last bar. end_ns is the unclamped last event of any kind and
+    // can sit past it, since book and tape rows outlive the bars.
+    const e = Number(meta.seekable_end_ns ?? meta.end_ns);
+    if (Number.isFinite(e) && e > 0) endNs = (endNs == null) ? e : Math.min(endNs, e);
+    const s = Number(meta.start_ns);
+    if (Number.isFinite(s) && s > 0) startNs = (startNs == null) ? s : Math.max(startNs, s);
+  }
+  return { startNs, endNs };
+}
+
+async function refreshTimelineBounds(){
+  const symbol = $('symbol').value.trim();
+  const day = $('day').value.trim();
+  const key = `${symbol}|${day}|${_distinctChartTfs().join(',')}`;
+  if (sessionBounds?.key === key) { _syncTimeline(playheadNs); return; }
+  const b = await _fetchSessionBounds(symbol, day);
+  sessionBounds = (b.startNs != null && b.endNs != null && b.endNs > b.startNs) ? { key, ...b } : null;
+  const bar = $('timelineBar'), tl = $('timeline');
+  if (!tl) return;
+  if (!sessionBounds) {
+    tl.disabled = true; bar?.classList.add('empty');
+    $('timelineStart').textContent = $('timelineEnd').textContent = '--:--:--';
+    return;
+  }
+  tl.disabled = false; bar?.classList.remove('empty');
+  tl.min = '0';
+  tl.max = String(Math.floor((sessionBounds.endNs - sessionBounds.startNs) / 1e9));
+  $('timelineStart').textContent = nsToEtHms(sessionBounds.startNs);
+  $('timelineEnd').textContent = nsToEtHms(sessionBounds.endNs);
+  _syncTimeline(playheadNs);
+}
+
+function _syncTimeline(ns){
+  const tl = $('timeline');
+  if (!tl || !sessionBounds || _timelineDragging || ns == null) return;
+  tl.value = String(Math.round((Number(ns) - sessionBounds.startNs) / 1e9));
+  const pct = Math.max(0, Math.min(100, 100 * (Number(ns) - sessionBounds.startNs) / (sessionBounds.endNs - sessionBounds.startNs)));
+  const lbl = $('timelineLbl');
+  if (lbl) lbl.textContent = `${pct.toFixed(0)}%`;
+}
+
+/** Clamps a jump target to the session and to blind-mode's forward-only rule. Null = refuse. */
+function _jumpTarget(curNs, targetNs, bounds, forwardOnly){
+  let t = Number(targetNs);
+  if (!Number.isFinite(t)) return null;
+  if (bounds) t = Math.min(bounds.endNs, Math.max(bounds.startNs, t));
+  if (forwardOnly && curNs != null && t < Number(curNs)) return null;
+  return Math.round(t);
+}
+
+/**
+ * Moves the replay to an absolute time, resuming playback if it was running. Going back prunes
+ * fills after the target (same as Load), so that asks first when it would discard any.
+ */
+async function jumpToNs(targetNs){
+  const cur = playheadNs ?? loadedStartNs;
+  if (cur == null) { setErr('Load a session before jumping.'); return; }
+  const t = _jumpTarget(cur, targetNs, sessionBounds, !!blindMode);
+  if (t == null) { setErr('Blind mode: the replay clock only moves forward.'); _syncTimeline(cur); return; }
+  const lost = fills.filter(f=> Number(f.ts_ns) > t).length;
+  if (lost && !confirm(`Rewinding to ${nsToEtHms(t)} removes ${lost} fill(s) made after that time. Continue?`)) {
+    _syncTimeline(cur);
+    return;
+  }
+  const wasPlaying = !isPaused;
+  stopStream();
+  isPaused = true;
+  $('ts').value = nsToEt(t);
+  await doLoad(true);
+  if (wasPlaying) await doPlay(true);
+}
+
+function jumpBySeconds(sec){
+  const cur = playheadNs ?? loadedStartNs;
+  if (cur == null) { setErr('Load a session before jumping.'); return; }
+  return jumpToNs(Number(cur) + Number(sec) * 1e9);
+}
+
+/** Next/previous option value in a speed list, clamped at the ends. */
+function _stepSpeed(values, cur, dir){
+  const v = values.map(Number);
+  let i = v.indexOf(Number(cur));
+  if (i < 0) i = v.findIndex(x=> x >= Number(cur));
+  if (i < 0) i = v.length - 1;
+  return v[Math.max(0, Math.min(v.length - 1, i + (dir > 0 ? 1 : -1)))];
+}
+
+function stepSpeed(dir){
+  const sel = $('speed');
+  if (!sel) return;
+  const next = _stepSpeed(Array.from(sel.options).map(o=>o.value), sel.value, dir);
+  if (String(next) === sel.value) return;
+  sel.value = String(next);
+  sel.dispatchEvent(new Event('change'));
+  setStatus(`Speed ${next}x`);
 }
 
 async function doPlay(shouldBroadcast=true){
@@ -5195,7 +7384,7 @@ async function doPlay(shouldBroadcast=true){
   if (isPaused && playheadNs != null) {
     isPaused = false;
     startUnifiedStream(playheadNs);
-    $('pause').textContent = 'Pause';
+    _syncPlayBtn();
     if (shouldBroadcast) {
       _broadcast({cmd:'play', symbol:$('symbol').value.trim(), day:$('day').value.trim(), ts:$('ts').value.trim(), speed:$('speed').value, playheadNs});
     }
@@ -5206,7 +7395,7 @@ async function doPlay(shouldBroadcast=true){
   isPaused = false;
   const start = playheadNs ?? loadedStartNs;
   startUnifiedStream(start);
-  $('pause').textContent = 'Pause';
+  _syncPlayBtn();
   if (shouldBroadcast) {
     _broadcast({cmd:'play', symbol:$('symbol').value.trim(), day:$('day').value.trim(), ts:$('ts').value.trim(), speed:$('speed').value, playheadNs:start});
   }
@@ -5216,21 +7405,74 @@ function doPause(shouldBroadcast=true){
   setStatus('Paused');
   stopStream();
   isPaused = true;
-  $('pause').textContent = 'Resume';
+  _syncPlayBtn();
   if (shouldBroadcast) {
     _broadcast({cmd:'pause', symbol:$('symbol').value.trim(), day:$('day').value.trim(), speed:$('speed').value, playheadNs});
   }
 }
 
+/**
+ * Jumps straight to the end of the session, so a finished day can be reviewed whole -- the bars and
+ * every marker on them -- without replaying to the end at 1x.
+ *
+ * Goes through doLoad() rather than nudging the playhead: the playhead only ever moves forward, so
+ * the charts, book and tape only agree on the new time if the session is reloaded there.
+ */
+async function doSkipToEnd(shouldBroadcast=true){
+  const symbol = $('symbol').value.trim();
+  const day = $('day').value.trim();
+  if (!symbol || !day){ setErr('Set a symbol and day before skipping to the end.'); return; }
+  stopStream();
+  isPaused = true;
+  _syncPlayBtn();
+  setStatus('Finding end of data…');
+
+  const { endNs } = await _fetchSessionBounds(symbol, day);
+  if (endNs == null){
+    setStatus('');
+    setErr('Skip to end failed: could not find the end of this session.');
+    return;
+  }
+  $('ts').value = nsToEt(endNs);
+  await doLoad(shouldBroadcast);
+}
+
 $('load').addEventListener('click', ()=>doLoad(true));
 
-// Play always plays (kept for convenience)
-$('play').addEventListener('click', ()=>doPlay(true));
+$('play').addEventListener('click', ()=>togglePlay());
+document.querySelectorAll('[data-jump]').forEach(b=>{
+  b.addEventListener('click', ()=>jumpBySeconds(Number(b.getAttribute('data-jump'))));
+});
+$('err').addEventListener('click', ()=>setErr(''));
 
-// Pause button is a toggle: Pause <-> Resume
-$('pause').addEventListener('click', ()=>{
-  if (isPaused) doPlay(true);
-  else doPause(true);
+// Timeline: the label follows the thumb while dragging; the jump happens on release.
+(function initTimeline(){
+  const tl = $('timeline');
+  if (!tl) return;
+  tl.addEventListener('input', ()=>{
+    _timelineDragging = true;
+    if (sessionBounds) $('timelineLbl').textContent = nsToEtHms(sessionBounds.startNs + Number(tl.value) * 1e9);
+  });
+  tl.addEventListener('change', async ()=>{
+    _timelineDragging = false;
+    if (sessionBounds) await jumpToNs(sessionBounds.startNs + Number(tl.value) * 1e9);
+  });
+})();
+
+// Enter in the symbol / date / time boxes loads, like pressing Load.
+for (const id of ['symbol', 'day', 'tsTime']){
+  $(id)?.addEventListener('keydown', (e)=>{
+    if (e.key === 'Enter' && !e.target.readOnly) { e.preventDefault(); doLoad(true); }
+  });
+}
+
+$('skip-end').addEventListener('click', ()=>doSkipToEnd(true));
+
+$('next-setup').addEventListener('click', ()=>doNextSetup());
+
+$('blind-day').addEventListener('click', ()=>{
+  if (blindMode) exitBlindDay(true);
+  else startBlindDay();
 });
 
 // Changing speed mid-session had no effect: speed was only read when a stream started, so the
@@ -5242,7 +7484,22 @@ $('speed').addEventListener('change', ()=>{
 
 // Build initial windows
 const ws = $('workspace');
-ws.style.height = `calc(100vh - ${document.querySelector('.topbar').getBoundingClientRect().height}px)`;
+function _sizeWorkspace(){
+  const top = document.querySelector('.topbar')?.getBoundingClientRect().height ?? 0;
+  const tl = $('timelineBar')?.getBoundingClientRect().height ?? 0;
+  ws.style.height = `calc(100vh - ${Math.ceil(top + tl)}px)`;
+}
+_sizeWorkspace();
+let _resizeTimer = null;
+window.addEventListener('resize', ()=>{
+  clearTimeout(_resizeTimer);
+  _resizeTimer = setTimeout(()=>{
+    _sizeWorkspace();
+    // A maximized window tracks the workspace; everything else is only pulled back if it got lost.
+    document.querySelectorAll('.win.wmax').forEach(w=>{ const {W,H}=_wsSize(); _setWinRect(w, {x:0,y:0,w:W,h:H}); });
+    ensureWindowsOnScreen();
+  }, 150);
+});
 
 // Restore some state from URL (popouts)
 if (QS.get('symbol')) $('symbol').value = QS.get('symbol');
@@ -5296,9 +7553,30 @@ makeWindow({
   title: 'Time and Sales',
   x: 444, y: 12, w: 420, h: 520,
   bodyHtml: `
-    <div id="tapeList"></div>
+    <div class="tapeBar">
+      <label for="tapeMin">Min size</label>
+      <input id="tapeMin" type="number" min="0" step="100" placeholder="0"/>
+      <span id="tapeMinHint">all prints</span>
+    </div>
+    <div id="tapeList" role="log" aria-label="Time and sales"></div>
   `
 });
+(function initTapeFilter(){
+  const inp = $('tapeMin'), hint = $('tapeMinHint');
+  if (!inp) return;
+  const sync = ()=>{ if (hint) hint.textContent = tapeMinSize > 0 ? `hiding prints under ${tapeMinSize}` : 'all prints'; };
+  inp.value = tapeMinSize ? String(tapeMinSize) : '';
+  sync();
+  inp.addEventListener('change', ()=>{
+    tapeMinSize = Math.max(0, Math.floor(Number(inp.value) || 0));
+    try { localStorage.setItem(TAPE_MIN_KEY, String(tapeMinSize)); } catch {}
+    // Prints already listed are hidden/unhidden in place; ones skipped while filtering are gone.
+    document.querySelectorAll('#tapeList .tline').forEach(l=>{
+      l.hidden = tapeMinSize > 0 && Number(l.dataset.size) < tapeMinSize;
+    });
+    sync();
+  });
+})();
 
 makeWindow({
   id: 'entry',
@@ -5338,6 +7616,22 @@ document.getElementById('hist-clear')?.addEventListener('click', (e)=>{
   renderHistory();
 });
 renderHistory();
+
+makeWindow({
+  id: 'bot',
+  title: 'Bot Run',
+  x: 660, y: 520, w: 760, h: 460,
+  bodyHtml: makeBotHtml()
+});
+initBotWindow();
+
+makeWindow({
+  id: 'practice',
+  title: 'Practice Session',
+  x: 1408, y: 544, w: 420, h: 480,
+  bodyHtml: makePracticeHtml()
+});
+initPracticeWindow();
 
 makeWindow({
   id: 'orders',
@@ -5383,12 +7677,16 @@ makeWindow({
 });
 initNewsWindow();
 
-// Primary chart TF selector in topbar now drives "add chart"
-const addBtn = document.createElement('button');
-addBtn.textContent = 'Add Chart';
-addBtn.className = 'primary';
-addBtn.style.marginLeft = '6px';
-document.querySelector('.topbar').insertBefore(addBtn, document.querySelector('.spacer'));
+// Top-bar window buttons, grouped after the playback controls.
+function _topbarButton(text, title){
+  const b = document.createElement('button');
+  b.textContent = text;
+  b.className = 'primary';
+  if (title) b.title = title;
+  document.querySelector('.topbar').insertBefore(b, document.querySelector('.spacer'));
+  return b;
+}
+const addBtn = _topbarButton('Add Chart', 'Add a 1s chart (change its timeframe in the chart)');
 addBtn.addEventListener('click', ()=>{
   const ch = createChartWindow('1s');
   tvResize(ch);
@@ -5399,82 +7697,87 @@ addBtn.addEventListener('click', ()=>{
 function spawnWindowInPage(id){
   const w = document.getElementById(id);
   if (!w) return;
-  try { if (w.dataset?.closed === '1') delete w.dataset.closed; } catch {}
-  w.style.display = 'block';
-  // nudge so repeated spawns are visible
-  const x = _numPx(w.style.left, 10);
-  const y = _numPx(w.style.top, 10);
-  w.style.left = `${x + 12}px`;
-  w.style.top = `${y + 12}px`;
+  const wasVisible = _winVisible(w);
+  _showWin(w);
+  // Nudge an already-open window so a repeat click is visibly "something", then keep it reachable.
+  if (wasVisible) {
+    const r = _winRect(w);
+    _setWinRect(w, { ...r, x: r.x + 12, y: r.y + 12 });
+  }
+  ensureWindowsOnScreen();
   try { bringToFront(w); } catch {}
   try { scheduleLayoutSave(); } catch {}
 }
 
-const winBtn = document.createElement('button');
-winBtn.textContent = 'Windows';
-winBtn.className = 'primary';
-winBtn.style.marginLeft = '6px';
-document.querySelector('.topbar').insertBefore(winBtn, document.querySelector('.spacer'));
+const winBtn = _topbarButton('Windows', 'Open windows, charts and layout presets');
+winBtn.setAttribute('aria-haspopup', 'true');
+winBtn.setAttribute('aria-expanded', 'false');
 
 // Quick access: Settings button (shows the Settings window)
-const settingsBtn = document.createElement('button');
-settingsBtn.textContent = 'Settings';
-settingsBtn.className = 'primary';
-settingsBtn.style.marginLeft = '6px';
-document.querySelector('.topbar').insertBefore(settingsBtn, document.querySelector('.spacer'));
+const settingsBtn = _topbarButton('Settings', 'Hotkeys, trading rules, layout and about');
 settingsBtn.addEventListener('click', (e)=>{
   e.preventDefault();
   try { spawnWindowInPage('settings'); } catch {}
 });
 
 const winPanel = document.createElement('div');
-winPanel.style.position = 'fixed';
-winPanel.style.right = '14px';
-winPanel.style.top = '58px';
-winPanel.style.zIndex = '9999';
-winPanel.style.display = 'none';
-winPanel.style.width = '320px';
-winPanel.style.padding = '10px';
-winPanel.style.border = '1px solid var(--grid)';
-winPanel.style.borderRadius = '12px';
-winPanel.style.background = 'rgba(15,23,35,0.97)';
-winPanel.style.boxShadow = '0 10px 30px rgba(0,0,0,0.45)';
+winPanel.className = 'popPanel';
+winPanel.setAttribute('role', 'dialog');
+winPanel.setAttribute('aria-label', 'Window picker');
 winPanel.innerHTML = `
-  <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
-    <div style="color:var(--muted); font-weight:800; font-size:12px;">Window Picker</div>
-    <button class="wbtn" id="wp-close" style="padding:4px 8px;">Close</button>
+  <div class="popHead">
+    <div class="popTitle">Windows</div>
+    <button class="wbtn" id="wp-close">Close</button>
   </div>
-  <div style="height:10px;"></div>
-  <div style="color:var(--muted); font-weight:800; font-size:12px;">Spawn window</div>
-  <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
+  <div class="popTitle">Layout</div>
+  <div class="popBtns">
+    <button class="wbtn primary" data-layout="trading" title="Book, tape, charts, order entry, positions and orders">Trading</button>
+    <button class="wbtn primary" data-layout="review" title="Charts, bot run and trade history">Review</button>
+    <button class="wbtn" data-layout="tile" title="Arrange every open window in a grid">Tile</button>
+    <button class="wbtn" data-layout="reset" title="Built-in positions and the default 5m / 1m / 10s charts">Reset</button>
+  </div>
+  <div class="popTitle">Show window</div>
+  <div class="popBtns">
     <button class="wbtn" data-win="l2">LVL2</button>
     <button class="wbtn" data-win="tape">Tape</button>
     <button class="wbtn" data-win="entry">Order Entry</button>
     <button class="wbtn" data-win="commands">Commands</button>
     <button class="wbtn" data-win="positions">Positions</button>
     <button class="wbtn" data-win="history">History</button>
+    <button class="wbtn" data-win="bot">Bot</button>
+    <button class="wbtn" data-win="practice">Practice</button>
     <button class="wbtn" data-win="orders">Open Orders</button>
     <button class="wbtn" data-win="news">News</button>
     <button class="wbtn" data-win="settings">Settings</button>
   </div>
-  <div style="height:12px;"></div>
-  <div style="color:var(--muted); font-weight:800; font-size:12px;">Spawn chart</div>
-  <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
-    <button class="wbtn" data-chart="1s">Chart 1s</button>
-    <button class="wbtn" data-chart="10s">Chart 10s</button>
-    <button class="wbtn" data-chart="1m">Chart 1m</button>
-    <button class="wbtn" data-chart="5m">Chart 5m</button>
+  <div class="popTitle">Add chart</div>
+  <div class="popBtns">
+    <button class="wbtn" data-chart="1s">1s</button>
+    <button class="wbtn" data-chart="10s">10s</button>
+    <button class="wbtn" data-chart="1m">1m</button>
+    <button class="wbtn" data-chart="5m">5m</button>
   </div>
-  <div style="height:10px;"></div>
-  <div class="entryHint">Spawn shows the window in the current page. Charts can be spawned repeatedly.</div>
+  <div class="entryHint">Charts can be added repeatedly. Double-click any title bar to maximize it.</div>
 `;
 document.body.appendChild(winPanel);
 
-function _closeWinPanel(){ winPanel.style.display = 'none'; }
-winBtn.addEventListener('click', ()=>{
-  winPanel.style.display = (winPanel.style.display === 'none') ? 'block' : 'none';
+function _setWinPanel(open){
+  winPanel.classList.toggle('open', !!open);
+  winBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) {
+    const r = winBtn.getBoundingClientRect();
+    winPanel.style.top = `${Math.round(r.bottom + 6)}px`;
+  }
+}
+winBtn.addEventListener('click', ()=> _setWinPanel(!winPanel.classList.contains('open')));
+winPanel.querySelector('#wp-close')?.addEventListener('click', (e)=>{ e.preventDefault(); _setWinPanel(false); });
+document.addEventListener('keydown', (e)=>{ if (e.key === 'Escape' && winPanel.classList.contains('open')) _setWinPanel(false); });
+document.addEventListener('mousedown', (e)=>{
+  if (winPanel.classList.contains('open') && !winPanel.contains(e.target) && e.target !== winBtn) _setWinPanel(false);
 });
-winPanel.querySelector('#wp-close')?.addEventListener('click', (e)=>{ e.preventDefault(); _closeWinPanel(); });
+winPanel.querySelectorAll('button[data-layout]').forEach(b=>{
+  b.addEventListener('click', (e)=>{ e.preventDefault(); runLayoutAction(b.getAttribute('data-layout')); _setWinPanel(false); });
+});
 winPanel.querySelectorAll('button[data-win]').forEach(b=>{
   b.addEventListener('click', (e)=>{
     e.preventDefault();
@@ -5493,6 +7796,11 @@ winPanel.querySelectorAll('button[data-chart]').forEach(b=>{
   });
 });
 
+// Icon-only buttons get names for screen readers.
+for (const [id, label] of [['l2Gear', 'LVL2 color settings'], ['pos-gear', 'Position columns']]){
+  $(id)?.setAttribute('aria-label', label);
+}
+
 function _placeWin(win, x, y, w, h){
   win.style.left = `${x}px`;
   win.style.top = `${y}px`;
@@ -5506,27 +7814,17 @@ applyLayoutToExistingWindows(_layout);
 
 // Charts: restore from layout if present, otherwise create defaults
 const _chartLayouts = Array.isArray(_layout?.charts) ? _layout.charts : [];
-if (_chartLayouts.length) {
-  // remove any existing charts created earlier (none by default currently)
-  for (const c of _chartLayouts){
-    const tf = c?.tf || '1s';
-    const ch = createChartWindow(tf);
-    _placeWin(ch.win, Number(c.x ?? 12), Number(c.y ?? 548), Number(c.w ?? 460), Number(c.h ?? 520));
-    tvResize(ch);
-  }
-} else {
-  // Default charts: 5m, 1m, 10s (arranged left-to-right beneath L2 + Tape)
-  const ch5m = createChartWindow('5m');
-  _placeWin(ch5m.win, 12, 548, 460, 520);
-  tvResize(ch5m);
+for (const c of (_chartLayouts.length ? _chartLayouts : DEFAULT_CHART_LAYOUT)){
+  const ch = createChartWindow(c?.tf || '1s');
+  _placeWin(ch.win, Number(c.x ?? 12), Number(c.y ?? 548), Number(c.w ?? 460), Number(c.h ?? 520));
+  if (c.min) toggleMinimizeWindow(ch.win);
+  tvResize(ch);
+}
 
-  const ch1m = createChartWindow('1m');
-  _placeWin(ch1m.win, 484, 548, 460, 520);
-  tvResize(ch1m);
-
-  const ch10s = createChartWindow('10s');
-  _placeWin(ch10s.win, 956, 548, 460, 520);
-  tvResize(ch10s);
+// A layout saved on a bigger monitor can put windows past the edge of this one.
+if (!POPOUT) {
+  const moved = ensureWindowsOnScreen();
+  if (moved) setStatus(`Moved ${moved} window${moved === 1 ? '' : 's'} that ran off-screen into view`);
 }
 
 // Save layout shortly after initial render (creates/updates Configs/layout.json)
@@ -5548,7 +7846,7 @@ if (POPOUT){
 }
 
 // init snapshot
-loadSnapshot();
+loadSnapshot().then(()=>{ _syncPlayBtn(); refreshTimelineBounds(); }).catch(()=>{});
 // init news (optional dataset; reveals as the playhead advances)
 loadNews();
 </script>
@@ -5593,6 +7891,25 @@ def _price_to_float(x: Any) -> Optional[float]:
         # Deliberately narrow: a blanket `except Exception` here hid a NameError for years, turning
         # a broken import into "every price is None" rather than a crash.
         return None
+
+
+def _size_to_int(x: Any) -> int:
+    """Size counterpart to _price_to_float: a NaN padding slot means "no level", so 0 shares.
+
+    A recorded session writes null for depth levels the venue never published -- IB routinely
+    shows fewer than 10 on a thin small cap -- and pyarrow reads a nullable int column back as
+    float64 with NaN in the holes. The price side above has always tolerated that; this side
+    did `int(nan)` instead and took the whole snapshot down with a 500, which made a recorded
+    day impossible to open even once its bars existed.
+    """
+    if x is None:
+        return 0
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    # NaN is the padding slot, not a size.
+    return 0 if v != v else int(v)
 
 
 def _ts_to_ns(x: Any) -> int:
@@ -5921,11 +8238,31 @@ def _load_booktape_uncached(symbol: str, day: str, data_dir: Path) -> Dict[str, 
                 f"{name} ladder row count ({len(arr)}) does not match timestamps ({len(mbp_ts)}) in {mbp_path.name}"
             )
 
+    # Same ascending-order requirement as the tape and the bars; see _load_ohlcv. The ladders are
+    # numpy matrices, so reorder them with the same permutation to keep each row with its timestamp.
+    if any(mbp_ts[i] < mbp_ts[i - 1] for i in range(1, len(mbp_ts))):
+        order = np.argsort(np.asarray(mbp_ts, dtype=np.int64), kind="stable")
+        mbp_ts = [mbp_ts[i] for i in order]
+        bid_px, bid_sz = bid_px[order], bid_sz[order]
+        ask_px, ask_sz = ask_px[order], ask_sz[order]
+        print(f"[warn] {mbp_path.name} (symbol={symbol}): book snapshots were not sorted by "
+              f"timestamp; sorted {len(mbp_ts)} rows at load time.")
+
     trd_cols = ["ts_event", "symbol", "price", "size"]
     trd = _read_parquet_cols(trd_path, trd_cols, filters=[("symbol", "=", symbol)])
     trd_ts = [_ts_to_ns(x) for x in trd["ts_event"]]
     trd_px = [x for x in trd["price"]]
     trd_sz = [int(x) for x in trd["size"]]
+
+    # The tape is binary-searched to position the replay cursor, so it must be ascending. Files
+    # written by incremental downloads are not: see the sort in _load_ohlcv for the full reasoning.
+    if any(trd_ts[i] < trd_ts[i - 1] for i in range(1, len(trd_ts))):
+        order = sorted(range(len(trd_ts)), key=trd_ts.__getitem__)
+        trd_ts = [trd_ts[i] for i in order]
+        trd_px = [trd_px[i] for i in order]
+        trd_sz = [trd_sz[i] for i in order]
+        print(f"[warn] {trd_path.name} (symbol={symbol}): trades were not sorted by timestamp; "
+              f"sorted {len(trd_ts)} prints at load time.")
 
     out = {
         "mbp_ts": mbp_ts,
@@ -6034,6 +8371,25 @@ def _load_ohlcv_uncached(symbol: str, day: str, data_dir: Path, tf: str) -> Dict
     ohl_c = [x for x in ohl["close"]]
     ohl_v = [int(x) for x in ohl["volume"]]
 
+    # Never trust on-disk row order.
+    #
+    # Every lookup below (_resolve_effective_ts, _candles_window, the stream cursor) binary-searches
+    # ohl_ts. Incremental downloads concatenate parquet files without re-sorting, so a day file can
+    # hold two independently-sorted runs -- and a bisect over that returns nonsense: wrong windows,
+    # more bars than were asked for, and a descending timestamp handed to the chart, which makes
+    # Lightweight Charts throw "Value is null" out of its paint pass. Sorting here repairs every
+    # existing file at load time instead of requiring a re-download.
+    if any(ohl_ts[i] < ohl_ts[i - 1] for i in range(1, len(ohl_ts))):
+        order = sorted(range(len(ohl_ts)), key=ohl_ts.__getitem__)
+        ohl_ts = [ohl_ts[i] for i in order]
+        ohl_o = [ohl_o[i] for i in order]
+        ohl_h = [ohl_h[i] for i in order]
+        ohl_l = [ohl_l[i] for i in order]
+        ohl_c = [ohl_c[i] for i in order]
+        ohl_v = [ohl_v[i] for i in order]
+        print(f"[warn] {ohl_path.name} (tf={tf}, symbol={symbol}): rows were not sorted by "
+              f"timestamp; sorted {len(ohl_ts)} bars at load time.")
+
     if GAPFILL_OHLCV:
         tf_ns = _TF_NS.get(tf, int(1e9))
         ohl_ts, ohl_o, ohl_h, ohl_l, ohl_c, ohl_v = _gapfill_ohlcv(
@@ -6133,8 +8489,8 @@ def _book_at_or_before(day: LoadedDay, ts_ns: int) -> Tuple[Optional[int], Dict[
             "bids": [[None, 0] for _ in range(10)],
             "asks": [[None, 0] for _ in range(10)],
         }
-    bids = [[_price_to_float(day.bid_px[i][j]), int(day.bid_sz[i][j])] for j in range(10)]
-    asks = [[_price_to_float(day.ask_px[i][j]), int(day.ask_sz[i][j])] for j in range(10)]
+    bids = [[_price_to_float(day.bid_px[i][j]), _size_to_int(day.bid_sz[i][j])] for j in range(10)]
+    asks = [[_price_to_float(day.ask_px[i][j]), _size_to_int(day.ask_sz[i][j])] for j in range(10)]
     return day.mbp_ts[i], {"type": "book", "ts_event": int(day.mbp_ts[i]), "bids": bids, "asks": asks}
 
 
@@ -6206,6 +8562,20 @@ def _resolve_effective_ts(day: LoadedDay, ts_ns: int) -> Tuple[int, Optional[str
     if eff != int(ts_ns):
         return eff, f"Exact chart bucket missing; snapped to {eff}."
     return eff, None
+
+
+def _seekable_end_ns(day: LoadedDay) -> Optional[int]:
+    """
+    The latest timestamp a snapshot can actually be loaded at.
+
+    bounds() reports the last event of any kind, but book and tape rows routinely run past the
+    final OHLCV bar and _resolve_effective_ts refuses anything beyond it. Clamping to the last bar
+    is what lets "skip to the end of the day" land on a time that loads instead of a 400.
+    """
+    if not day.ohl_ts:
+        return None
+    _lo, hi = day.bounds()
+    return min(int(hi), int(day.ohl_ts[-1]))
 
 
 def _json_for_inline_script(value: Any) -> str:
@@ -6319,7 +8689,32 @@ def index():
         ("__DISK_SETTINGS__", "settings"),
     ):
         html = html.replace(placeholder, _json_for_inline_script(_read_cfg(name)))
+    app_info = {
+        "build": _build_id(),
+        "data_dir": str(DATA_DIR_DEFAULT),
+        "configs_dir": str(CONFIGS_DIR),
+        "botruns_dir": str(_botruns_root()),
+    }
+    html = html.replace("__APP_INFO__", _json_for_inline_script(app_info))
     return HTMLResponse(html)
+
+
+@functools.lru_cache(maxsize=1)
+def _build_id() -> str:
+    """Short git commit (with "+local changes" when the tree is dirty), or "unknown" outside git."""
+    try:
+        root = str(PROJECT_ROOT)
+        sha = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=True,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", root, "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+        return f"{sha} + local changes" if dirty else sha
+    except Exception:
+        return "unknown"
 
 
 @APP.get("/api/config/load")
@@ -6424,24 +8819,32 @@ def metadata(
     tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
 ):
     symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+    real_symbol, real_day, shift_ns = _resolve_replay_target(symbol, day)
     try:
-        loaded = _load_day(symbol, day, data_path, tz_name, tf=tf)
+        loaded = _load_day(real_symbol, real_day, data_path, tz_name, tf=tf)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
     lo, hi = loaded.bounds()
+    # Echo the REQUESTED symbol/day, not the resolved ones: for a blind alias the real identity
+    # must never appear in a response, and the timestamps are moved onto the blind clock.
     return JSONResponse(
-        {
-            "symbol": symbol,
-            "day": day,
-            "tz_name": tz_name,
-            "data_dir": str(data_path),
-            "tf": loaded.tf,
-            "start_ns": lo,
-            "end_ns": hi,
-            # Only the count, not the array: this used to serialize every bar timestamp for the day
-            # (~23k values at 1s), a multi-megabyte response for a "metadata" endpoint.
-            "ohlcv_bar_count": len(loaded.ohl_ts),
-        }
+        _shift_payload(
+            {
+                "symbol": symbol,
+                "day": day,
+                "tz_name": tz_name,
+                "data_dir": str(data_path),
+                "tf": loaded.tf,
+                "start_ns": lo,
+                "end_ns": hi,
+                # end_ns is the last event of any kind; this is the last one /api/snapshot will accept.
+                "seekable_end_ns": _seekable_end_ns(loaded),
+                # Only the count, not the array: this used to serialize every bar timestamp for the day
+                # (~23k values at 1s), a multi-megabyte response for a "metadata" endpoint.
+                "ohlcv_bar_count": len(loaded.ohl_ts),
+            },
+            shift_ns,
+        )
     )
 
 
@@ -6493,6 +8896,1193 @@ def catalog(
     return JSONResponse(payload)
 
 
+# ---------------------------------------------------------------- bot runs
+#
+# A backtest run exported by rcbot (`python -m rcbot export`) lands in `botruns/<run_id>/`
+# as one JSON per session plus an index. Serving it here rather than having the UI read
+# files directly keeps the same-origin and path-traversal rules in one place, and means the
+# UI does not need to know the layout on disk.
+
+
+def _botruns_root() -> Path:
+    """Sibling of the data directory, so a run and the sessions it replayed live together."""
+    return Path(__file__).resolve().parent.parent / "botruns"
+
+
+def _safe_run_dir(run: str) -> Path:
+    # `run` reaches the filesystem, so it is restricted to the characters run ids actually
+    # use. Rejecting rather than sanitising keeps a mangled id from silently reading the
+    # wrong run.
+    if not run or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run):
+        raise HTTPException(status_code=400, detail="bad run id")
+    d = _botruns_root() / run
+    if not d.is_dir():
+        raise HTTPException(status_code=404, detail=f"no such run: {run}")
+    return d
+
+
+_BOT_REVIEW_MAX_BYTES = 100_000
+_BOT_REVIEW_LOCK = threading.Lock()
+
+
+def _read_review_rows(run_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """Latest valid review row for each candidate; tolerate an old partial final line."""
+    path = run_dir / "reviews.jsonl"
+    if not path.is_file():
+        return {}
+    rows: Dict[str, Dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        candidate_id = str(row.get("candidate_id") or "")
+        if candidate_id:
+            rows[candidate_id] = row
+    return rows
+
+
+def _write_review_rows(run_dir: Path, rows: Iterable[Dict[str, Any]]) -> None:
+    """Atomically replace one run's JSONL review file."""
+    path = run_dir / "reviews.jsonl"
+    tmp = path.with_name(f"{path.name}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _review_blocking_factors(candidate: Dict[str, Any]) -> List[str]:
+    """New exports provide true blockers; old exports fall back to raw failed gates."""
+    if "blocking_factors" in candidate:
+        raw = candidate.get("blocking_factors") or []
+    elif candidate.get("outcome") != "emitted":
+        raw = candidate.get("failed_gates") or []
+    else:
+        raw = []
+    return [str(item) for item in raw if str(item)]
+
+
+def _bot_review_items(run_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
+    """Build the run-wide trade and near-miss review queue from session slices."""
+    index_path = run_dir / "index.json"
+    try:
+        meta = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"bad bot run index: {exc}") from exc
+
+    schema_version = int(meta.get("schema_version") or 1)
+    reviews = _read_review_rows(run_dir)
+    items: List[Dict[str, Any]] = []
+    for entry in meta.get("sessions") or []:
+        day = str(entry.get("day") or "")
+        symbol = str(entry.get("symbol") or "").upper()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        if not re.fullmatch(r"[A-Z0-9.\-]{1,16}", symbol):
+            continue
+        session_path = run_dir / f"{day}.{symbol}.json"
+        if not session_path.is_file():
+            continue
+        try:
+            session = json.loads(session_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        candidates = session.get("candidates") or []
+        by_id = {
+            str(c.get("candidate_id")): c
+            for c in candidates
+            if c.get("candidate_id")
+        }
+        trades = session.get("trades") or []
+        taken_ids = {
+            str(t.get("candidate_id")) for t in trades if t.get("candidate_id")
+        }
+
+        for trade in trades:
+            candidate_id = str(trade.get("candidate_id") or "")
+            candidate = by_id.get(candidate_id)
+            if not candidate_id or candidate is None:
+                continue
+            setup_ts = int(candidate.get("ts_ns") or trade.get("entry_ts_ns") or 0)
+            entry_ts = int(trade.get("entry_ts_ns") or setup_ts)
+            exit_ts = trade.get("exit_ts_ns")
+            if exit_ts is None:
+                held = float(trade.get("held_seconds") or 0.0)
+                exit_ts = entry_ts + int(max(0.0, held) * 1_000_000_000)
+            item = {
+                "candidate_id": candidate_id,
+                "item_type": "trade",
+                "day": day,
+                "symbol": symbol,
+                "ts_ns": setup_ts,
+                "before_ts_ns": max(1, setup_ts - 60_000_000_000),
+                "after_ts_ns": int(exit_ts) + 60_000_000_000,
+                "detector": candidate.get("detector") or trade.get("detector"),
+                "grade": candidate.get("grade") or trade.get("grade"),
+                "trigger_px": candidate.get("trigger_px") or trade.get("trigger_px"),
+                "stop_px": candidate.get("stop_px") or trade.get("stop_px"),
+                "target_px": candidate.get("target_px") or trade.get("target_px"),
+                "features": candidate.get("features") or {},
+                "blocking_factors": [],
+                "pnl": trade.get("pnl"),
+                "realized_r": trade.get("realized_r"),
+                "reason": trade.get("reason"),
+                "review": reviews.get(candidate_id),
+            }
+            items.append(item)
+
+        for candidate in candidates:
+            candidate_id = str(candidate.get("candidate_id") or "")
+            if not candidate_id or candidate_id in taken_ids:
+                continue
+            factors = _review_blocking_factors(candidate)
+            if not (1 <= len(factors) <= 2):
+                continue
+            setup_ts = int(candidate.get("ts_ns") or 0)
+            items.append(
+                {
+                    "candidate_id": candidate_id,
+                    "item_type": "near_miss",
+                    "day": day,
+                    "symbol": symbol,
+                    "ts_ns": setup_ts,
+                    "before_ts_ns": max(1, setup_ts - 60_000_000_000),
+                    "after_ts_ns": setup_ts + 120_000_000_000,
+                    "detector": candidate.get("detector"),
+                    "grade": candidate.get("grade"),
+                    "trigger_px": candidate.get("trigger_px"),
+                    "stop_px": candidate.get("stop_px"),
+                    "target_px": candidate.get("target_px"),
+                    "features": candidate.get("features") or {},
+                    "blocking_factors": factors,
+                    "pnl": None,
+                    "realized_r": None,
+                    "reason": None,
+                    "review": reviews.get(candidate_id),
+                }
+            )
+
+    items.sort(key=lambda item: (
+        str(item["day"]), int(item["ts_ns"]), str(item["symbol"]), str(item["candidate_id"])
+    ))
+    return items, schema_version
+
+
+@APP.get("/api/botruns")
+def botruns():
+    """Every exported run, newest first, with enough summary to choose between them."""
+    root = _botruns_root()
+    if not root.is_dir():
+        return JSONResponse({"root": str(root), "runs": []})
+
+    runs = []
+    for d in sorted(root.iterdir()):
+        idx = d / "index.json"
+        if not d.is_dir() or not idx.is_file():
+            continue
+        try:
+            meta = json.loads(idx.read_text())
+        except Exception:
+            continue
+        sessions = meta.get("sessions") or []
+        agg = meta.get("aggregate") or {}
+        runs.append(
+            {
+                "run_id": meta.get("run_id", d.name),
+                # Written by rcbot: when the run happened and which parameters were different.
+                # Older exports have no title, so fall back to the id rather than a blank row.
+                "title": meta.get("title") or meta.get("run_id", d.name),
+                "params": meta.get("params"),
+                "exported_at": meta.get("exported_at"),
+                "stressed": bool(meta.get("stressed")),
+                "sessions": len(sessions),
+                "trades": sum(int(s.get("trades", 0)) for s in sessions),
+                "pnl": round(sum(float(s.get("pnl", 0.0)) for s in sessions), 2),
+                "win_rate": agg.get("win_rate"),
+                "days": sorted({s.get("day") for s in sessions if s.get("day")}),
+            }
+        )
+    runs.sort(key=lambda r: str(r.get("exported_at") or ""), reverse=True)
+    return JSONResponse({"root": str(root), "runs": runs})
+
+
+@APP.get("/api/botrun")
+def botrun(
+    run: str = Query(...),
+    symbol: str = Query(...),
+    day: str = Query(...),
+):
+    """One session of one run: the trades, the fills, and every candidate considered."""
+    d = _safe_run_dir(run)
+    sym = str(symbol).strip().upper()
+    if not re.fullmatch(r"[A-Z0-9.\-]{1,16}", sym):
+        raise HTTPException(status_code=400, detail="bad symbol")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(day).strip()):
+        raise HTTPException(status_code=400, detail="bad day")
+
+    path = d / f"{day}.{sym}.json"
+    if not path.is_file():
+        # Not an error: most sessions in a run have no activity for a given symbol, and the
+        # UI asks on every session change.
+        return JSONResponse(
+            {"run_id": run, "day": day, "symbol": sym,
+             "trades": [], "fills": [], "candidates": [], "present": False}
+        )
+    payload = json.loads(path.read_text())
+    payload["present"] = True
+    return JSONResponse(payload)
+
+
+@APP.get("/api/botreviews")
+def botreviews(run: str = Query(...)):
+    """Run-wide review queue: taken trades and candidates blocked by only 1–2 factors."""
+    run_dir = _safe_run_dir(run)
+    items, schema_version = _bot_review_items(run_dir)
+    return JSONResponse(
+        {
+            "run_id": run,
+            "schema_version": schema_version,
+            "complete_blocking_factors": schema_version >= 2,
+            "items": items,
+        }
+    )
+
+
+@APP.post("/api/botreviews")
+async def save_botreview(request: Request):
+    """Upsert one human review while keeping one JSONL row per candidate."""
+    _require_same_origin(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    encoded = json.dumps(payload).encode("utf-8")
+    if len(encoded) > _BOT_REVIEW_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="review too large")
+
+    run = str(payload.get("run") or "")
+    candidate_id = str(payload.get("candidate_id") or "")
+    note = payload.get("note")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", candidate_id):
+        raise HTTPException(status_code=400, detail="bad candidate id")
+    if not isinstance(note, str):
+        raise HTTPException(status_code=400, detail="note must be a string")
+
+    run_dir = _safe_run_dir(run)
+    with _BOT_REVIEW_LOCK:
+        items, _schema_version = _bot_review_items(run_dir)
+        item = next((x for x in items if x["candidate_id"] == candidate_id), None)
+        if item is None:
+            raise HTTPException(status_code=404, detail="candidate is not reviewable in this run")
+        rows = _read_review_rows(run_dir)
+        row = {
+            "run_id": run,
+            "candidate_id": candidate_id,
+            "item_type": item["item_type"],
+            "day": item["day"],
+            "symbol": item["symbol"],
+            "note": note,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        rows[candidate_id] = row
+        _write_review_rows(run_dir, rows.values())
+    return JSONResponse({"ok": True, "review": row})
+
+
+# ---------------------------------------------------------------- blind sessions
+#
+# A blind session hides WHICH ticker and WHICH day is being replayed, so a practice day cannot be
+# recognized (and its outcome remembered). The server hands out an alias symbol (e.g. "SIM-K4Q7")
+# plus a fake calendar day, and keeps the real (symbol, day) mapping to itself. Every data endpoint
+# resolves the alias server-side and shifts all timestamps by a whole number of weeks, so the
+# client -- charts, tape, clock, URL -- genuinely never sees the real date. Time-of-day and weekday
+# are preserved exactly (the shift is week-aligned and checked against DST), because intraday
+# behaviour depends on them.
+
+_WEEK_NS = 7 * 86400 * 1_000_000_000
+_BLIND_ALIAS_PREFIX = "SIM-"
+_BLIND_ALIAS_RE = re.compile(r"SIM-[A-Z0-9]{4,8}")
+_BLIND_ALIAS_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no I/L/O/0/1 lookalikes
+_BLIND_LOCK = threading.Lock()
+_BLIND_SESSIONS: Dict[str, Dict[str, Any]] = {}
+
+
+def _practice_root() -> Path:
+    """Sibling of botruns: human practice results live next to the bot's."""
+    return Path(__file__).resolve().parent.parent / "practicesessions"
+
+
+def _blind_dir() -> Path:
+    return _practice_root() / "_blind"
+
+
+def _pick_blind_shift_weeks(real_day: str, tz_name: str = LOCAL_TZ_NAME_DEFAULT) -> int:
+    """
+    Random backward shift, in whole weeks, that keeps ET wall-clock time identical.
+
+    Week multiples preserve the weekday. Requiring the same UTC offset on both dates keeps
+    09:30 ET mapping to 09:30 ET across the shift (i.e. both dates are on the same side of a
+    DST transition); otherwise every displayed time would be an hour off.
+    """
+    if ZoneInfo is None:  # pragma: no cover - zoneinfo is present everywhere we run
+        return 104
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:  # pragma: no cover
+        return 104
+    real_noon = datetime.strptime(real_day, "%Y-%m-%d").replace(hour=12, tzinfo=tz)
+    for _ in range(200):
+        weeks = random.randint(30, 400)
+        fake_noon = real_noon - timedelta(weeks=weeks)
+        if fake_noon.utcoffset() == real_noon.utcoffset():
+            return weeks
+    return 104
+
+
+def _make_blind_session(
+    symbol: str,
+    day: str,
+    start_ts_ns: int,
+    tz_name: str = LOCAL_TZ_NAME_DEFAULT,
+    jitter_s: int = 600,
+) -> Dict[str, Any]:
+    """Allocate an alias for (symbol, day) and persist the mapping server-side."""
+    weeks = _pick_blind_shift_weeks(day, tz_name)
+    shift_ns = weeks * _WEEK_NS
+    fake_day = (datetime.strptime(day, "%Y-%m-%d") - timedelta(weeks=weeks)).strftime("%Y-%m-%d")
+    # Start-time jitter (always forward, so data exists): even a memorized opening print
+    # cannot anchor the session if the first visible moment differs run to run.
+    jitter_ns = random.randint(0, max(0, int(jitter_s))) * 1_000_000_000
+    start_real = int(start_ts_ns) + jitter_ns
+    with _BLIND_LOCK:
+        alias = None
+        for _ in range(100):
+            cand = _BLIND_ALIAS_PREFIX + "".join(random.choice(_BLIND_ALIAS_CHARS) for _ in range(4))
+            if cand not in _BLIND_SESSIONS and not (_blind_dir() / f"{cand}.json").exists():
+                alias = cand
+                break
+        if alias is None:  # pragma: no cover - 100 collisions over 29^4 aliases
+            raise RuntimeError("could not allocate a blind alias")
+        sess = {
+            "alias": alias,
+            "symbol": str(symbol).upper(),
+            "day": str(day),
+            "fake_day": fake_day,
+            "shift_ns": int(shift_ns),
+            "start_ts_ns_real": int(start_real),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "revealed": False,
+        }
+        _BLIND_SESSIONS[alias] = sess
+        d = _blind_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(d / f"{alias}.json", sess)
+    return sess
+
+
+def _blind_lookup(symbol: str) -> Optional[Dict[str, Any]]:
+    """Alias -> session dict, surviving server restarts via the on-disk copy."""
+    s = str(symbol or "").strip().upper()
+    if not _BLIND_ALIAS_RE.fullmatch(s):
+        return None
+    with _BLIND_LOCK:
+        sess = _BLIND_SESSIONS.get(s)
+        if sess is not None:
+            return sess
+        path = _blind_dir() / f"{s}.json"
+        if path.is_file():
+            try:
+                sess = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            _BLIND_SESSIONS[s] = sess
+            return sess
+    return None
+
+
+def _save_blind_session(sess: Dict[str, Any]) -> None:
+    with _BLIND_LOCK:
+        _BLIND_SESSIONS[str(sess["alias"])] = sess
+        d = _blind_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(d / f"{sess['alias']}.json", sess)
+
+
+def _resolve_replay_target(symbol: str, day: str) -> Tuple[str, str, int]:
+    """
+    Resolve a (possibly aliased) symbol/day to the real files plus the timestamp shift.
+
+    Returns (real_symbol, real_day, shift_ns) where shift_ns = real_time - blind_time (0 when
+    not blind). The client-sent day is ignored for aliases: only the server knows the real one.
+    """
+    sess = _blind_lookup(symbol)
+    if sess is None:
+        if str(symbol or "").strip().upper().startswith(_BLIND_ALIAS_PREFIX):
+            raise HTTPException(status_code=404, detail=f"unknown blind session: {symbol}")
+        return symbol, day, 0
+    return str(sess["symbol"]), str(sess["day"]), int(sess["shift_ns"])
+
+
+# Every timestamp field any data endpoint emits. Shifting at the payload boundary (rather than in
+# each endpoint's body) keeps the blind clock impossible to leak by forgetting one field.
+_SHIFT_TS_KEYS = frozenset(
+    {
+        "ts_ns", "ts_event", "t", "ts_requested", "ts_effective", "book_ts",
+        "end_effective", "start_ns", "end_ns", "seekable_end_ns", "start_ts_ns",
+    }
+)
+
+
+def _shift_payload(obj: Any, shift_ns: int) -> Any:
+    """Recursively subtract shift_ns from every known timestamp field (real clock -> blind clock)."""
+    if not shift_ns:
+        return obj
+    if isinstance(obj, list):
+        return [_shift_payload(x, shift_ns) for x in obj]
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _SHIFT_TS_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool) and v:
+                out[k] = int(v) - int(shift_ns)
+            else:
+                out[k] = _shift_payload(v, shift_ns)
+        return out
+    return obj
+
+
+def _blind_safe_detail(e: Exception, shift_ns: int) -> str:
+    """
+    Error text safe to send to a blind client. Loader and range errors embed the real day, file
+    paths and raw epoch timestamps, any of which identifies the session.
+    """
+    if not shift_ns:
+        return str(e)
+    return "blind session data error (identifying detail withheld; check the server log)"
+
+
+def _format_ns_et(ts_ns: int, tz_name: str = LOCAL_TZ_NAME_DEFAULT) -> str:
+    tz = None
+    if ZoneInfo is not None:
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = None
+    return datetime.fromtimestamp(int(ts_ns) / 1e9, tz=tz).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _practice_day_results() -> Dict[Tuple[str, str], float]:
+    """Net practice P&L per real (symbol, day), summed across every finished session."""
+    out: Dict[Tuple[str, str], float] = {}
+    root = _practice_root()
+    if not root.is_dir():
+        return out
+    for d in sorted(root.iterdir()):
+        s = d / "summary.json"
+        if not d.is_dir() or not s.is_file():
+            continue
+        try:
+            summary = json.loads(s.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for sd in summary.get("session_days") or []:
+            key = (str(sd.get("symbol") or "").upper(), str(sd.get("day") or ""))
+            if not key[0] or not key[1]:
+                continue
+            try:
+                out[key] = out.get(key, 0.0) + float(sd.get("net") or 0.0)
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _blind_sample_weights(items: List[Any]) -> List[float]:
+    """
+    Deliberate-practice sampler: days you lost money on come back around more often, days you
+    have never traded come next, and days you already beat come least often. The user cannot
+    tell which bucket a draw came from, which is what keeps the "will this day work?" question
+    honest.
+    """
+    history = _practice_day_results()
+    weights: List[float] = []
+    for it in items:
+        key = (str(it.symbol).upper(), str(it.day))
+        if key not in history:
+            weights.append(2.0)
+        elif history[key] < 0:
+            weights.append(3.0)
+        else:
+            weights.append(1.0)
+    return weights
+
+
+@APP.post("/api/blind/start")
+async def blind_start(request: Request):
+    """
+    Pick a random practice session and return only its alias + blind clock. The response
+    deliberately contains nothing that identifies the real ticker or date.
+    """
+    _require_same_origin(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    data_dir = str(body.get("data_dir") or DATA_DIR_DEFAULT)
+    tz_name = str(body.get("tz_name") or LOCAL_TZ_NAME_DEFAULT)
+    try:
+        jitter_s = int(body.get("jitter_s", 600))
+    except (TypeError, ValueError):
+        jitter_s = 600
+    jitter_s = max(0, min(jitter_s, 3600))
+    try:
+        data_path = _resolve_data_dir(data_dir)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    from DataCatalog import scan_catalog  # Simulator/DataCatalog.py (local module)
+
+    items = scan_catalog(data_path, tz_name=tz_name)
+    if not items:
+        raise HTTPException(status_code=400, detail="no replayable sessions found in the data directory")
+    weights = _blind_sample_weights(items)
+    pick = random.choices(items, weights=weights, k=1)[0]
+    sess = _make_blind_session(pick.symbol, pick.day, pick.start_ts_ns, tz_name=tz_name, jitter_s=jitter_s)
+    fake_start_ns = int(sess["start_ts_ns_real"]) - int(sess["shift_ns"])
+    return JSONResponse(
+        {
+            "alias": sess["alias"],
+            "day": sess["fake_day"],
+            "ts": _format_ns_et(fake_start_ns, tz_name),
+            "start_ts_ns": fake_start_ns,
+        }
+    )
+
+
+@APP.post("/api/blind/reveal")
+async def blind_reveal(request: Request):
+    """De-anonymize one blind session (for the end-of-session review)."""
+    _require_same_origin(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    alias = str(payload.get("alias") or "").strip().upper()
+    sess = _blind_lookup(alias)
+    if sess is None:
+        raise HTTPException(status_code=404, detail=f"unknown blind session: {alias}")
+    if not sess.get("revealed"):
+        sess = {**sess, "revealed": True, "revealed_at": datetime.now(timezone.utc).isoformat()}
+        _save_blind_session(sess)
+    return JSONResponse({"alias": alias, "symbol": sess["symbol"], "day": sess["day"]})
+
+
+# ---------------------------------------------------------------- next setup (from bot runs)
+
+
+def _botruns_newest_first() -> List[Tuple[str, Path]]:
+    """(run_id, run_dir) for every exported run, newest export first."""
+    root = _botruns_root()
+    if not root.is_dir():
+        return []
+    rows: List[Tuple[str, str, Path]] = []
+    for d in root.iterdir():
+        idx = d / "index.json"
+        if not d.is_dir() or not idx.is_file():
+            continue
+        try:
+            meta = json.loads(idx.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rows.append((str(meta.get("exported_at") or ""), str(meta.get("run_id") or d.name), d))
+    rows.sort(reverse=True)
+    return [(rid, d) for _, rid, d in rows]
+
+
+def _load_botrun_session(run_dir: Path, day: str, symbol: str) -> Optional[Dict[str, Any]]:
+    path = run_dir / f"{day}.{symbol}.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+@APP.get("/api/next_setup")
+def next_setup(
+    symbol: str = Query(...),
+    day: str = Query(...),
+    after_ts_ns: int = Query(..., description="Playhead (blind clock if aliased). Returns the first candidate strictly after it."),
+    run: str = Query("", description="Bot run id. Empty = newest run that covers this session."),
+    scope: str = Query("emitted", description="emitted | all (all includes rejected candidates)"),
+):
+    """
+    The next detected setup after a point in time, from rcbot's exported candidates.
+
+    Works for blind aliases too: the alias resolves server-side and the returned timestamp is
+    on the blind clock, so jumping to the next setup reveals nothing about the real session.
+    """
+    try:
+        symbol = _validate_symbol(symbol)
+        day = _validate_day(day)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    scope = (scope or "emitted").strip().lower()
+    if scope not in ("emitted", "all"):
+        raise HTTPException(status_code=400, detail="scope must be emitted or all")
+
+    real_sym, real_day, shift_ns = _resolve_replay_target(symbol, day)
+    after_real = int(after_ts_ns) + shift_ns
+
+    if run:
+        run_dirs = [(run, _safe_run_dir(run))]
+    else:
+        run_dirs = _botruns_newest_first()
+    checked = 0
+    for run_id, run_dir in run_dirs:
+        session = _load_botrun_session(run_dir, real_day, real_sym)
+        if session is None:
+            continue
+        checked += 1
+        cands = [
+            c for c in (session.get("candidates") or [])
+            if isinstance(c, dict) and (scope == "all" or c.get("outcome") == "emitted")
+        ]
+        cands.sort(key=lambda c: int(c.get("ts_ns") or 0))
+        upcoming = [c for c in cands if int(c.get("ts_ns") or 0) > after_real]
+        if not upcoming:
+            # This run covers the session but has nothing left; a run picked purely for being
+            # newer should not shadow an older run that still has candidates ahead.
+            continue
+        c = upcoming[0]
+        return JSONResponse(
+            {
+                "found": True,
+                "run_id": run_id,
+                "ts_ns": int(c.get("ts_ns") or 0) - shift_ns,
+                "detector": c.get("detector"),
+                "outcome": c.get("outcome"),
+                "grade": c.get("grade"),
+                "remaining": len(upcoming),
+            }
+        )
+    detail = None
+    if checked == 0:
+        detail = "no bot run covers this session (run `python -m rcbot backtest --detect-only` + export)"
+    return JSONResponse({"found": False, "runs_checked": checked, "detail": detail})
+
+
+# ---------------------------------------------------------------- practice sessions
+#
+# A practice session is one human sitting: possibly several tickers and several (blind) days.
+# The browser posts every fill/load/tag as it happens into an append-only JSONL journal, so the
+# results survive refreshes and crashes; ending the session computes the combined statistics,
+# de-anonymizes any blind days played, and compares the human's entries against the bot's
+# detected setups for the same sessions.
+
+_PRACTICE_LOCK = threading.Lock()
+_PRACTICE_ID_RE = re.compile(r"ps-\d{8}-\d{6}-[a-z0-9]{4}")
+_PRACTICE_EVENTS_PER_POST = 200
+_PRACTICE_FILE_MAX_BYTES = 8_000_000
+_PRACTICE_SCRATCH_USD = 0.01          # |net| below this is a scratch, not a win or loss
+_PRACTICE_REVENGE_WINDOW_NS = 90 * 1_000_000_000
+_COACH_MATCH_WINDOW_NS = 120 * 1_000_000_000
+
+
+def _practice_session_dir(session_id: str, must_exist: bool = True) -> Path:
+    sid = str(session_id or "").strip()
+    if not _PRACTICE_ID_RE.fullmatch(sid):
+        raise HTTPException(status_code=400, detail="bad practice session id")
+    d = _practice_root() / sid
+    if must_exist and not d.is_dir():
+        raise HTTPException(status_code=404, detail=f"no such practice session: {sid}")
+    return d
+
+
+def _practice_read_events(session_dir: Path) -> List[Dict[str, Any]]:
+    path = session_dir / "events.jsonl"
+    if not path.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue  # tolerate a torn final line from a crash mid-write
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def _practice_round_trips(fills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Pair raw fills into round-trip trades per symbol (position 0 -> ... -> 0), mirroring the
+    client's average-cost accounting so the summary agrees with what the Positions pane showed.
+    A flip (long straight to short) closes one trade and opens the next at the flip price.
+    """
+    by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+    for f in fills:
+        sym = str(f.get("symbol") or "").upper()
+        if not sym:
+            continue
+        by_symbol.setdefault(sym, []).append(f)
+
+    trades: List[Dict[str, Any]] = []
+    for sym, fs in by_symbol.items():
+        fs = sorted(fs, key=lambda x: int(x.get("ts_ns") or 0))
+        shares = 0
+        avg_cost: Optional[float] = None
+        cur: Optional[Dict[str, Any]] = None
+
+        def _open_trade(ts_ns: int, direction: str) -> Dict[str, Any]:
+            return {
+                "symbol": sym, "direction": direction, "entry_ts_ns": int(ts_ns),
+                "exit_ts_ns": None, "gross": 0.0, "fees": 0.0, "net": 0.0,
+                "max_shares": 0, "fills": 0, "tags": [],
+            }
+
+        for f in fs:
+            try:
+                qty = int(f.get("qty") or 0)
+                px = float(f.get("price") or 0.0)
+                fee = float(f.get("fee") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            side = str(f.get("side") or "BUY").upper()
+            ts_ns = int(f.get("ts_ns") or 0)
+            if qty <= 0 or px <= 0:
+                continue
+            delta = qty if side == "BUY" else -qty
+
+            if shares == 0:
+                cur = _open_trade(ts_ns, "long" if delta > 0 else "short")
+                trades.append(cur)
+                avg_cost = px
+            if cur is not None:
+                cur["fees"] += fee
+                cur["fills"] += 1
+
+            prev = shares
+            nxt = shares + delta
+            if prev != 0 and ((prev > 0) == (delta > 0)):
+                # adding in the same direction: weighted average cost
+                avg_cost = ((abs(prev) * float(avg_cost or px)) + (qty * px)) / max(1, abs(nxt))
+            elif prev != 0:
+                # reducing / closing / flipping
+                close_qty = min(qty, abs(prev))
+                sign = 1 if prev > 0 else -1
+                if cur is not None:
+                    cur["gross"] += close_qty * (px - float(avg_cost or px)) * sign
+                if nxt == 0:
+                    if cur is not None:
+                        cur["exit_ts_ns"] = ts_ns
+                        cur = None
+                    avg_cost = None
+                elif (prev > 0) != (nxt > 0):
+                    # flipped through zero: end the old trade, open the next at the flip price
+                    if cur is not None:
+                        cur["exit_ts_ns"] = ts_ns
+                    cur = _open_trade(ts_ns, "long" if nxt > 0 else "short")
+                    trades.append(cur)
+                    avg_cost = px
+                    cur["fees"] += 0.0  # fee already booked on the closing trade
+                    cur["fills"] += 1
+            shares = nxt
+            if cur is not None:
+                cur["max_shares"] = max(int(cur["max_shares"]), abs(shares))
+
+        # a still-open position at session end is treated as exiting valueless movement: keep the
+        # trade with exit_ts_ns=None so the summary can flag it rather than hide it
+    for t in trades:
+        t["net"] = round(float(t["gross"]) - float(t["fees"]), 6)
+        t["gross"] = round(float(t["gross"]), 6)
+        t["fees"] = round(float(t["fees"]), 6)
+        if t["exit_ts_ns"] is not None:
+            t["hold_s"] = round((int(t["exit_ts_ns"]) - int(t["entry_ts_ns"])) / 1e9, 3)
+        else:
+            t["hold_s"] = None
+    trades.sort(key=lambda t: int(t["entry_ts_ns"]))
+    return trades
+
+
+def _attach_tags(trades: List[Dict[str, Any]], tag_events: List[Dict[str, Any]]) -> None:
+    """A tag lands on the trade whose lifetime contains it, else the nearest earlier trade."""
+    for ev in tag_events:
+        tag = str(ev.get("tag") or "").strip()
+        if not tag:
+            continue
+        ts = int(ev.get("ts_ns") or 0)
+        sym = str(ev.get("symbol") or "").upper()
+        candidates = [t for t in trades if not sym or t["symbol"] == sym]
+        target = None
+        for t in candidates:
+            end = t["exit_ts_ns"] if t["exit_ts_ns"] is not None else None
+            if int(t["entry_ts_ns"]) <= ts and (end is None or ts <= int(end) + 1):
+                target = t
+        if target is None:
+            earlier = [t for t in candidates if int(t["entry_ts_ns"]) <= ts]
+            target = earlier[-1] if earlier else (candidates[0] if candidates else None)
+        if target is not None and tag not in target["tags"]:
+            target["tags"].append(tag)
+
+
+def _agg_trades(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    closed = [t for t in trades if t["exit_ts_ns"] is not None]
+    wins = [t for t in closed if t["net"] > _PRACTICE_SCRATCH_USD]
+    losses = [t for t in closed if t["net"] < -_PRACTICE_SCRATCH_USD]
+    scratches = [t for t in closed if abs(t["net"]) <= _PRACTICE_SCRATCH_USD]
+    gross_win = sum(t["net"] for t in wins)
+    gross_loss = -sum(t["net"] for t in losses)
+    decisive = len(wins) + len(losses)
+    return {
+        "trades": len(trades),
+        "closed": len(closed),
+        "wins": len(wins),
+        "losses": len(losses),
+        "scratches": len(scratches),
+        "win_rate": round(len(wins) / decisive, 4) if decisive else None,
+        "gross": round(sum(t["gross"] for t in trades), 2),
+        "fees": round(sum(t["fees"] for t in trades), 2),
+        "net": round(sum(t["net"] for t in trades), 2),
+        "avg_win": round(gross_win / len(wins), 2) if wins else None,
+        "avg_loss": round(-gross_loss / len(losses), 2) if losses else None,
+        "profit_factor": round(gross_win / gross_loss, 3) if gross_loss > 1e-9 else None,
+        "largest_win": round(max((t["net"] for t in closed), default=0.0), 2) if closed else None,
+        "largest_loss": round(min((t["net"] for t in closed), default=0.0), 2) if closed else None,
+    }
+
+
+def _discipline_stats(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    The stats that measure the trader rather than the trades: revenge entries (re-entering the
+    same symbol within seconds of a losing exit), holding losers longer than winners, and the
+    worst losing streak.
+    """
+    closed = sorted((t for t in trades if t["exit_ts_ns"] is not None), key=lambda t: int(t["entry_ts_ns"]))
+    revenge = 0
+    last_losing_exit: Dict[str, int] = {}
+    for t in closed:
+        prev_exit = last_losing_exit.get(t["symbol"])
+        if prev_exit is not None and 0 <= int(t["entry_ts_ns"]) - prev_exit <= _PRACTICE_REVENGE_WINDOW_NS:
+            revenge += 1
+        if t["net"] < -_PRACTICE_SCRATCH_USD:
+            last_losing_exit[t["symbol"]] = int(t["exit_ts_ns"])
+
+    win_holds = [t["hold_s"] for t in closed if t["net"] > _PRACTICE_SCRATCH_USD and t["hold_s"] is not None]
+    loss_holds = [t["hold_s"] for t in closed if t["net"] < -_PRACTICE_SCRATCH_USD and t["hold_s"] is not None]
+
+    max_consec_losses = 0
+    streak = 0
+    for t in closed:
+        if t["net"] < -_PRACTICE_SCRATCH_USD:
+            streak += 1
+            max_consec_losses = max(max_consec_losses, streak)
+        elif t["net"] > _PRACTICE_SCRATCH_USD:
+            streak = 0
+    return {
+        "revenge_trades": revenge,
+        "avg_hold_win_s": round(sum(win_holds) / len(win_holds), 1) if win_holds else None,
+        "avg_hold_loss_s": round(sum(loss_holds) / len(loss_holds), 1) if loss_holds else None,
+        "max_consecutive_losses": max_consec_losses,
+    }
+
+
+def _practice_symbol_day_map(events: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """
+    Displayed symbol -> {symbol, day, shift_ns, alias?} with blind aliases resolved to the real
+    session. `day` for a plain load is whatever the load event carried.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for ev in events:
+        if str(ev.get("type")) != "load":
+            continue
+        sym = str(ev.get("symbol") or "").upper()
+        if not sym:
+            continue
+        sess = _blind_lookup(sym)
+        if sess is not None:
+            out[sym] = {
+                "symbol": str(sess["symbol"]).upper(),
+                "day": str(sess["day"]),
+                "shift_ns": int(sess["shift_ns"]),
+                "alias": sym,
+            }
+        else:
+            out[sym] = {"symbol": sym, "day": str(ev.get("day") or ""), "shift_ns": 0, "alias": None}
+    return out
+
+
+def _practice_coach(
+    trades: List[Dict[str, Any]],
+    symbol_map: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Compare the human's entries with rcbot's emitted candidates for every session traded:
+    which detected setups were taken (and how late), which were missed, and how many entries
+    matched no detected setup at all.
+    """
+    out: List[Dict[str, Any]] = []
+    for disp_sym, info in symbol_map.items():
+        real_sym, real_day, shift_ns = info["symbol"], info["day"], int(info["shift_ns"])
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", real_day or ""):
+            continue
+        session = None
+        run_id = None
+        for rid, run_dir in _botruns_newest_first():
+            session = _load_botrun_session(run_dir, real_day, real_sym)
+            if session is not None:
+                run_id = rid
+                break
+        if session is None:
+            continue
+        cands = sorted(
+            (int(c.get("ts_ns") or 0) for c in (session.get("candidates") or []) if c.get("outcome") == "emitted"),
+        )
+        entries = sorted(
+            int(t["entry_ts_ns"]) + shift_ns  # blind clock -> real clock
+            for t in trades
+            if t["symbol"] == disp_sym
+        )
+        taken = 0
+        delays_s: List[float] = []
+        unmatched_entries = set(entries)
+        for c_ts in cands:
+            best = None
+            for e_ts in entries:
+                if abs(e_ts - c_ts) <= _COACH_MATCH_WINDOW_NS and (best is None or abs(e_ts - c_ts) < abs(best - c_ts)):
+                    best = e_ts
+            if best is not None:
+                taken += 1
+                delays_s.append((best - c_ts) / 1e9)
+                unmatched_entries.discard(best)
+        out.append(
+            {
+                "symbol": real_sym,
+                "day": real_day,
+                "alias": info.get("alias"),
+                "run_id": run_id,
+                "setups_detected": len(cands),
+                "setups_taken": taken,
+                "setups_missed": len(cands) - taken,
+                "off_script_entries": len(unmatched_entries),
+                "avg_entry_delay_s": round(sum(delays_s) / len(delays_s), 1) if delays_s else None,
+            }
+        )
+    return out
+
+
+def _practice_stats(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Combined statistics for one practice session (all symbols and days it touched)."""
+    fills = [e for e in events if str(e.get("type")) == "fill"]
+    tag_events = [e for e in events if str(e.get("type")) == "tag"]
+    trades = _practice_round_trips(fills)
+    _attach_tags(trades, tag_events)
+    symbol_map = _practice_symbol_day_map(events)
+
+    per_symbol: Dict[str, Dict[str, Any]] = {}
+    for sym in sorted({t["symbol"] for t in trades}):
+        per_symbol[sym] = _agg_trades([t for t in trades if t["symbol"] == sym])
+    per_tag: Dict[str, Dict[str, Any]] = {}
+    all_tags = sorted({tag for t in trades for tag in t["tags"]})
+    for tag in all_tags:
+        per_tag[tag] = _agg_trades([t for t in trades if tag in t["tags"]])
+
+    closed = [t for t in trades if t["exit_ts_ns"] is not None]
+    equity = []
+    cum = 0.0
+    for t in sorted(closed, key=lambda t: int(t["exit_ts_ns"])):
+        cum += t["net"]
+        equity.append(round(cum, 2))
+
+    session_days = []
+    for disp_sym, info in symbol_map.items():
+        sym_trades = [t for t in trades if t["symbol"] == disp_sym]
+        if not sym_trades:
+            continue
+        session_days.append(
+            {
+                "symbol": info["symbol"],
+                "day": info["day"],
+                "alias": info.get("alias"),
+                "net": round(sum(t["net"] for t in sym_trades), 2),
+                "trades": len(sym_trades),
+            }
+        )
+
+    totals = _agg_trades(trades)
+    totals["fills"] = len(fills)
+    totals["open_at_end"] = len(trades) - len(closed)
+    return {
+        "totals": totals,
+        "discipline": _discipline_stats(trades),
+        "equity_curve": equity,
+        "per_symbol": per_symbol,
+        "per_tag": per_tag,
+        "session_days": session_days,
+        "coach": _practice_coach(trades, symbol_map),
+        "trades": trades,
+    }
+
+
+@APP.post("/api/practice/start")
+async def practice_start(request: Request):
+    _require_same_origin(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    title = str(body.get("title") or "").strip()[:120]
+    now = datetime.now(timezone.utc)
+    sid = f"ps-{now.strftime('%Y%m%d-%H%M%S')}-" + "".join(random.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(4))
+    d = _practice_session_dir(sid, must_exist=False)
+    d.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "session_id": sid,
+        "title": title or None,
+        "started_at": now.isoformat(),
+        "ended_at": None,
+    }
+    _write_json_atomic(d / "meta.json", meta)
+    return JSONResponse(meta)
+
+
+@APP.post("/api/practice/event")
+async def practice_event(request: Request):
+    """Append events (fills, loads, tags, notes) to a session's JSONL journal."""
+    _require_same_origin(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    d = _practice_session_dir(str(payload.get("session") or ""))
+    events = payload.get("events")
+    if not isinstance(events, list) or not events:
+        raise HTTPException(status_code=400, detail="events must be a non-empty list")
+    if len(events) > _PRACTICE_EVENTS_PER_POST:
+        raise HTTPException(status_code=400, detail=f"too many events in one post (max {_PRACTICE_EVENTS_PER_POST})")
+    for ev in events:
+        if not isinstance(ev, dict) or not str(ev.get("type") or "").strip():
+            raise HTTPException(status_code=400, detail="every event must be an object with a type")
+    path = d / "events.jsonl"
+    received_at = datetime.now(timezone.utc).isoformat()
+    with _PRACTICE_LOCK:
+        if path.is_file() and path.stat().st_size > _PRACTICE_FILE_MAX_BYTES:
+            raise HTTPException(status_code=400, detail="practice journal is full; end the session")
+        with open(path, "a", encoding="utf-8") as fh:
+            for ev in events:
+                row = {**ev, "received_at": received_at}
+                fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return JSONResponse({"ok": True, "appended": len(events)})
+
+
+@APP.post("/api/practice/end")
+async def practice_end(request: Request):
+    """Close a session: compute combined stats, de-anonymize blind days, persist the summary."""
+    _require_same_origin(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    d = _practice_session_dir(str(payload.get("session") or ""))
+    events = _practice_read_events(d)
+    summary = _practice_stats(events)
+
+    reveals = []
+    for sd in summary["session_days"]:
+        alias = sd.get("alias")
+        if not alias:
+            continue
+        sess = _blind_lookup(alias)
+        if sess is not None and not sess.get("revealed"):
+            _save_blind_session({**sess, "revealed": True, "revealed_at": datetime.now(timezone.utc).isoformat()})
+        reveals.append({"alias": alias, "symbol": sd["symbol"], "day": sd["day"]})
+    summary["blind_reveals"] = reveals
+
+    meta_path = d / "meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        meta = {"session_id": d.name}
+    if not meta.get("ended_at"):
+        meta["ended_at"] = datetime.now(timezone.utc).isoformat()
+        _write_json_atomic(meta_path, meta)
+    summary["meta"] = meta
+    _write_json_atomic(d / "summary.json", summary)
+    return JSONResponse(summary)
+
+
+@APP.get("/api/practice/sessions")
+def practice_sessions():
+    """Every practice session, newest first, with enough summary to build a progress view."""
+    root = _practice_root()
+    if not root.is_dir():
+        return JSONResponse({"root": str(root), "sessions": []})
+    rows = []
+    for d in sorted(root.iterdir(), reverse=True):
+        if not d.is_dir() or not _PRACTICE_ID_RE.fullmatch(d.name):
+            continue
+        try:
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            meta = {"session_id": d.name}
+        row = {
+            "session_id": d.name,
+            "title": meta.get("title"),
+            "started_at": meta.get("started_at"),
+            "ended_at": meta.get("ended_at"),
+        }
+        try:
+            summary = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+            totals = summary.get("totals") or {}
+            row.update({
+                "net": totals.get("net"),
+                "trades": totals.get("trades"),
+                "win_rate": totals.get("win_rate"),
+                "days": len(summary.get("session_days") or []),
+            })
+        except Exception:
+            pass
+        rows.append(row)
+    return JSONResponse({"root": str(root), "sessions": rows})
+
+
+@APP.get("/api/practice/session")
+def practice_session(id: str = Query(...)):
+    """One session in full: metadata plus statistics (live-computed if it has not ended)."""
+    d = _practice_session_dir(id)
+    try:
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    except Exception:
+        meta = {"session_id": d.name}
+    summary_path = d / "summary.json"
+    if summary_path.is_file() and meta.get("ended_at"):
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            summary = _practice_stats(_practice_read_events(d))
+    else:
+        summary = _practice_stats(_practice_read_events(d))
+    return JSONResponse({"meta": meta, "summary": summary})
+
+
 @APP.get("/api/news")
 def news(
     symbol: str = Query(...),
@@ -6508,8 +10098,13 @@ def news(
     Optional dataset: returns an empty list when news.<DAY>.parquet is absent.
     """
     symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+    real_symbol, real_day, shift_ns = _resolve_replay_target(symbol, day)
+    if shift_ns:
+        # Headlines name the company outright; no amount of timestamp shifting hides that.
+        # Blind sessions get no news rather than a leaky redaction.
+        return JSONResponse({"symbol": symbol, "day": day, "count": 0, "items": [], "blind": True})
     try:
-        items = _load_news(symbol, day, data_path)
+        items = _load_news(real_symbol, real_day, data_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -6544,16 +10139,19 @@ def snapshot(
     tz_name: str = Query(LOCAL_TZ_NAME_DEFAULT),
 ):
     symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+    real_symbol, real_day, shift_ns = _resolve_replay_target(symbol, day)
     try:
-        loaded = _load_day(symbol, day, data_path, tz_name, tf=tf)
+        loaded = _load_day(real_symbol, real_day, data_path, tz_name, tf=tf)
         if ts_ns is None:
             if ts is None:
                 raise ValueError("Provide either ts or ts_ns")
             ts_ns = _parse_ts_et_to_ns(ts, tz_name)
         else:
             ts_ns = int(ts_ns)
+        # A blind client speaks in its shifted clock; translate to the real one for lookups.
+        ts_ns += shift_ns
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
 
     try:
         # Range validation only. The snapped bucket start is NOT used as the playhead: snapping it
@@ -6562,7 +10160,9 @@ def snapshot(
         # already starts at the exact requested time; the snapshot now matches it.
         _snapped, warn = _resolve_effective_ts(loaded, ts_ns)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
+    if shift_ns and warn:
+        warn = "Exact chart bucket missing; snapped to an earlier bar."
 
     playhead_ns = int(ts_ns)
 
@@ -6580,16 +10180,19 @@ def snapshot(
     candles = _candles_window(loaded, window_start, playhead_ns)
 
     return JSONResponse(
-        {
-            "ts_requested": int(ts_ns),
-            "ts_effective": playhead_ns,
-            "book": book,
-            "trades": trades,
-            "candles": candles,
-            "book_ts": int(ts_book) if ts_book is not None else None,
-            "tf": loaded.tf,
-            "warning": warn,
-        }
+        _shift_payload(
+            {
+                "ts_requested": int(ts_ns),
+                "ts_effective": playhead_ns,
+                "book": book,
+                "trades": trades,
+                "candles": candles,
+                "book_ts": int(ts_book) if ts_book is not None else None,
+                "tf": loaded.tf,
+                "warning": warn,
+            },
+            shift_ns,
+        )
     )
 
 
@@ -6608,29 +10211,35 @@ def candles_window(
     Useful for zooming/panning back without loading book/trades.
     """
     symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+    real_symbol, real_day, shift_ns = _resolve_replay_target(symbol, day)
     try:
-        loaded = _load_day(symbol, day, data_path, tz_name, tf=tf)
-        end_ts_ns = int(end_ts_ns)
+        loaded = _load_day(real_symbol, real_day, data_path, tz_name, tf=tf)
+        end_ts_ns = int(end_ts_ns) + shift_ns
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
 
     try:
         # Range validation only; see the note in /api/snapshot about not snapping the playhead.
         _snapped, warn = _resolve_effective_ts(loaded, end_ts_ns)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
+    if shift_ns and warn:
+        warn = "Exact chart bucket missing; snapped to an earlier bar."
 
     tf_ns = _TF_NS.get(loaded.tf, int(1e9))
     end_ns = int(end_ts_ns)
     start_ns = max(loaded.ohl_ts[0] if loaded.ohl_ts else end_ns, end_ns - int(bars) * tf_ns)
     candles = _candles_window(loaded, start_ns, end_ns)
     return JSONResponse(
-        {
-            "tf": loaded.tf,
-            "end_effective": end_ns,
-            "warning": warn,
-            "candles": candles,
-        }
+        _shift_payload(
+            {
+                "tf": loaded.tf,
+                "end_effective": end_ns,
+                "warning": warn,
+                "candles": candles,
+            },
+            shift_ns,
+        )
     )
 
 
@@ -6650,22 +10259,23 @@ def warm(
     This is a sync endpoint, so FastAPI runs it in a worker thread and it won't stall the event loop.
     """
     symbol, day, dd = _validate_request_params(symbol, day, data_dir)
+    real_symbol, real_day, _shift_ns = _resolve_replay_target(symbol, day)
     requested = [t.strip() for t in str(tfs).split(",") if t.strip() in _TF_NS]
     if not requested:
         requested = ["1s"]
     loaded: Dict[str, Any] = {}
     errors: Dict[str, str] = {}
     try:
-        _load_booktape(symbol, day, dd)
+        _load_booktape(real_symbol, real_day, dd)
         loaded["booktape"] = True
     except Exception as e:
-        errors["booktape"] = str(e)
+        errors["booktape"] = _blind_safe_detail(e, _shift_ns)
     for t in requested:
         try:
-            d = _load_day(symbol, day, dd, tz_name, tf=t)
+            d = _load_day(real_symbol, real_day, dd, tz_name, tf=t)
             loaded[t] = len(d.ohl_ts)
         except Exception as e:
-            errors[t] = str(e)
+            errors[t] = _blind_safe_detail(e, _shift_ns)
     return JSONResponse({"symbol": symbol, "day": day, "loaded": loaded, "errors": errors})
 
 
@@ -6676,6 +10286,7 @@ async def _aiter_stream(
     request: Request,
     what: str,
     max_idle_s: float = MAX_IDLE_SLEEP_S_DEFAULT,
+    shift_ns: int = 0,
 ) -> Iterable[bytes]:
     """
     Server-sent event stream.
@@ -6707,15 +10318,17 @@ async def _aiter_stream(
     def emit(obj: Dict[str, Any]) -> bytes:
         return f"data: {json.dumps(obj, separators=(',',':'))}\n\n".encode("utf-8")
 
+    # Blind sessions: every emitted timestamp moves onto the blind clock (real - shift_ns), so a
+    # blind client never receives a real epoch time. Pacing below still uses real deltas.
     def _book_msg(i: int) -> Dict[str, Any]:
-        bids = [[_price_to_float(day.bid_px[i][j]), int(day.bid_sz[i][j])] for j in range(10)]
-        asks = [[_price_to_float(day.ask_px[i][j]), int(day.ask_sz[i][j])] for j in range(10)]
-        return {"type": "book", "ts_event": int(day.mbp_ts[i]), "bids": bids, "asks": asks}
+        bids = [[_price_to_float(day.bid_px[i][j]), _size_to_int(day.bid_sz[i][j])] for j in range(10)]
+        asks = [[_price_to_float(day.ask_px[i][j]), _size_to_int(day.ask_sz[i][j])] for j in range(10)]
+        return {"type": "book", "ts_event": int(day.mbp_ts[i]) - shift_ns, "bids": bids, "asks": asks}
 
     def _trade_msg(i: int) -> Dict[str, Any]:
         return {
             "type": "trade",
-            "ts_event": int(day.trd_ts[i]),
+            "ts_event": int(day.trd_ts[i]) - shift_ns,
             "price": _price_to_float(day.trd_px[i]),
             "size": int(day.trd_sz[i]),
         }
@@ -6726,8 +10339,8 @@ async def _aiter_stream(
             # ts_event is the bar's CLOSE, i.e. the moment this bar became observable. Candles used
             # to carry no ts_event at all, so the client could not advance its playhead from them and
             # had to buffer every bar until an unrelated book/trade event moved the clock forward.
-            "ts_event": int(day.ohl_ts[i]) + tf_ns,
-            "t": int(day.ohl_ts[i]),
+            "ts_event": int(day.ohl_ts[i]) + tf_ns - shift_ns,
+            "t": int(day.ohl_ts[i]) - shift_ns,
             "o": _price_to_float(day.ohl_o[i]),
             "h": _price_to_float(day.ohl_h[i]),
             "l": _price_to_float(day.ohl_l[i]),
@@ -6799,7 +10412,7 @@ async def _aiter_stream(
         if len(items) == 1:
             yield emit(items[0])
         else:
-            yield emit({"type": "batch", "ts_event": ts0, "items": items})
+            yield emit({"type": "batch", "ts_event": ts0 - shift_ns, "items": items})
 
 
 async def _aiter_stream_multi(
@@ -6810,6 +10423,7 @@ async def _aiter_stream_multi(
     request: Request,
     include_booktrades: bool,
     max_idle_s: float = MAX_IDLE_SLEEP_S_DEFAULT,
+    shift_ns: int = 0,
 ) -> Iterable[bytes]:
     """
     Single multiplexed SSE stream: book + trades + candles for MULTIPLE timeframes at once.
@@ -6839,14 +10453,14 @@ async def _aiter_stream_multi(
         return f"data: {json.dumps(obj, separators=(',',':'))}\n\n".encode("utf-8")
 
     def _book_msg(i: int) -> Dict[str, Any]:
-        bids = [[_price_to_float(booktape.bid_px[i][j]), int(booktape.bid_sz[i][j])] for j in range(10)]
-        asks = [[_price_to_float(booktape.ask_px[i][j]), int(booktape.ask_sz[i][j])] for j in range(10)]
-        return {"type": "book", "ts_event": int(mbp_ts[i]), "bids": bids, "asks": asks}
+        bids = [[_price_to_float(booktape.bid_px[i][j]), _size_to_int(booktape.bid_sz[i][j])] for j in range(10)]
+        asks = [[_price_to_float(booktape.ask_px[i][j]), _size_to_int(booktape.ask_sz[i][j])] for j in range(10)]
+        return {"type": "book", "ts_event": int(mbp_ts[i]) - shift_ns, "bids": bids, "asks": asks}
 
     def _trade_msg(i: int) -> Dict[str, Any]:
         return {
             "type": "trade",
-            "ts_event": int(trd_ts[i]),
+            "ts_event": int(trd_ts[i]) - shift_ns,
             "price": _price_to_float(booktape.trd_px[i]),
             "size": int(booktape.trd_sz[i]),
         }
@@ -6857,8 +10471,8 @@ async def _aiter_stream_multi(
             "type": "candle",
             "tf": tf,
             # See the note in _aiter_stream: ts_event is the bar CLOSE, the moment it is observable.
-            "ts_event": int(d.ohl_ts[i]) + tf_ns_by_tf[tf],
-            "t": int(d.ohl_ts[i]),
+            "ts_event": int(d.ohl_ts[i]) + tf_ns_by_tf[tf] - shift_ns,
+            "t": int(d.ohl_ts[i]) - shift_ns,
             "o": _price_to_float(d.ohl_o[i]),
             "h": _price_to_float(d.ohl_h[i]),
             "l": _price_to_float(d.ohl_l[i]),
@@ -6923,7 +10537,7 @@ async def _aiter_stream_multi(
         if len(items) == 1:
             yield emit(items[0])
         else:
-            yield emit({"type": "batch", "ts_event": ts0, "items": items})
+            yield emit({"type": "batch", "ts_event": ts0 - shift_ns, "items": items})
 
 
 @APP.get("/api/stream")
@@ -6978,6 +10592,7 @@ async def stream(
             raise HTTPException(status_code=400, detail=f"tfs contained no known timeframe (allowed: {sorted(_TF_NS)})")
 
     symbol, day, data_path = _validate_request_params(symbol, day, data_dir)
+    real_symbol, real_day, shift_ns = _resolve_replay_target(symbol, day)
 
     try:
         # Resolve the playhead timestamp against the base timeframe's OHLCV grid.
@@ -6985,15 +10600,17 @@ async def stream(
         # read. Doing it inline in this async endpoint blocked the whole event loop, freezing every
         # other request and every other client's in-flight stream.
         base_tf = tf_list[0] if tf_list else tf
-        loaded = await run_in_threadpool(_load_day, symbol, day, data_path, tz_name, base_tf)
+        loaded = await run_in_threadpool(_load_day, real_symbol, real_day, data_path, tz_name, base_tf)
         if ts_ns is None:
             if ts is None:
                 raise ValueError("Provide either ts or ts_ns")
             ts_ns = _parse_ts_et_to_ns(ts, tz_name)
         else:
             ts_ns = int(ts_ns)
+        # A blind client's clock is shifted; translate its requested start to the real timeline.
+        ts_ns += shift_ns
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
 
     try:
         # Validate the requested time is within the data range, but DO NOT use the snapped-back
@@ -7006,7 +10623,7 @@ async def stream(
         # true playhead. Start the stream at the EXACT requested playhead instead.
         _ts_eff, _ = _resolve_effective_ts(loaded, ts_ns)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
 
     start_ns = int(ts_ns)
 
@@ -7015,9 +10632,9 @@ async def stream(
         ohlcv_by_tf: Dict[str, LoadedDay] = {}
         try:
             for t in tf_list:
-                ohlcv_by_tf[t] = await run_in_threadpool(_load_day, symbol, day, data_path, tz_name, t)
+                ohlcv_by_tf[t] = await run_in_threadpool(_load_day, real_symbol, real_day, data_path, tz_name, t)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            raise HTTPException(status_code=400, detail=_blind_safe_detail(e, shift_ns)) from e
         include_bt = what in ("all", "booktrades")
 
         async def gen_multi() -> Iterable[bytes]:
@@ -7030,6 +10647,7 @@ async def stream(
                 request,
                 include_booktrades=include_bt,
                 max_idle_s=max_idle_s,
+                shift_ns=shift_ns,
             ):
                 yield chunk
 
@@ -7046,7 +10664,9 @@ async def stream(
     async def gen() -> Iterable[bytes]:
         # If client disconnects, we stop yielding.
         yield b"retry: 1000\n\n"
-        async for chunk in _aiter_stream(loaded, start_ns, speed, request, what=what, max_idle_s=max_idle_s):
+        async for chunk in _aiter_stream(
+            loaded, start_ns, speed, request, what=what, max_idle_s=max_idle_s, shift_ns=shift_ns
+        ):
             yield chunk
 
     return StreamingResponse(

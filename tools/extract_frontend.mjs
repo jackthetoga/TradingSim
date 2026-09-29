@@ -28,7 +28,7 @@ const html = htmlMatch[1];
 
 // The server substitutes these placeholders with JSON before serving. Replace them with `null`
 // so the extracted file is valid JavaScript.
-const substitutePlaceholders = (s) => s.replace(/__DISK_(?:LAYOUT|HOTKEYS|COMMANDS|SETTINGS)__/g, 'null');
+const substitutePlaceholders = (s) => s.replace(/__(?:DISK_(?:LAYOUT|HOTKEYS|COMMANDS|SETTINGS)|APP_INFO)__/g, 'null');
 
 const scriptRe = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g;
 const lines = new Array(htmlLineOffset).fill('');

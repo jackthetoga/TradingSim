@@ -18,6 +18,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+import sys
+
+# Keep the sibling import working whether this runs as a script or is imported from the repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from consolidate_mbp10 import consolidate as consolidate_mbp10  # noqa: E402
+
 
 def _require_databento():
     """
@@ -156,6 +163,52 @@ def _symbol_time_coverage(parquet_path: Path) -> dict[str, tuple[int, int]]:
     return cov
 
 
+def _sort_parquet_by_time(path: Path) -> bool:
+    """
+    Ensure a merged parquet is ascending by (symbol, timestamp). Returns True if it had to rewrite.
+
+    Merging is a plain concatenation, so a file built incrementally holds one sorted run per
+    download. Everything downstream -- the simulator bisects these arrays to place the replay
+    cursor -- assumes a single ascending run, and silently returns nonsense windows when that does
+    not hold. The check is cheap; the rewrite only happens when the file is actually out of order.
+    """
+    if not path.exists():
+        return False
+    pf = pq.ParquetFile(path)
+    names = pf.schema_arrow.names
+    ts_col = "ts_event" if "ts_event" in names else ("ts" if "ts" in names else None)
+    if ts_col is None:
+        return False
+
+    keys = [("symbol", "ascending")] if "symbol" in names else []
+    keys.append((ts_col, "ascending"))
+
+    table = pq.read_table(path)
+    ts = table.column(ts_col)
+    if pa.types.is_timestamp(ts.type):
+        ts = ts.cast(pa.int64())
+    sym = table.column("symbol") if "symbol" in names else None
+
+    # Only a within-symbol descent matters; symbols may legitimately be interleaved on disk.
+    ts_list = ts.to_pylist()
+    sym_list = sym.to_pylist() if sym is not None else [None] * len(ts_list)
+    seen: dict = {}
+    unsorted = False
+    for s, t in zip(sym_list, ts_list):
+        prev = seen.get(s)
+        if prev is not None and t is not None and t < prev:
+            unsorted = True
+            break
+        if t is not None:
+            seen[s] = t
+    if not unsorted:
+        return False
+
+    _write_parquet_atomic(table.sort_by(keys), path)
+    print(f"  [fix] {path.name}: rows were out of time order; rewrote sorted by {keys}.")
+    return True
+
+
 def _merge_parquets_concat(
     parquet_paths: Sequence[Path],
     out_path: Path,
@@ -177,16 +230,25 @@ def _merge_parquets_concat(
     first_pf = pq.ParquetFile(parquet_paths[0])
     schema = first_pf.schema_arrow
 
-    # Validate compatibility up-front to fail fast.
+    # Validate compatibility up-front to fail fast. The base file's columns win: inputs
+    # carrying extra columns (e.g. raw rtype/publisher_id/instrument_id from a fresh API
+    # download merged into a normalized file) are projected down to the base schema.
     for p in parquet_paths[1:]:
         pf = pq.ParquetFile(p)
-        if pf.schema_arrow.names != schema.names:
-            raise ValueError(
-                "Parquet schema column mismatch while merging:\n"
-                f"- base: {parquet_paths[0].name}: {schema.names}\n"
-                f"- other: {p.name}: {pf.schema_arrow.names}\n"
-                "These need to match to safely merge. Consider re-downloading into a fresh file."
-            )
+        other_names = pf.schema_arrow.names
+        if other_names != schema.names:
+            missing = [c for c in schema.names if c not in other_names]
+            if missing:
+                raise ValueError(
+                    "Parquet schema column mismatch while merging:\n"
+                    f"- base: {parquet_paths[0].name}: {schema.names}\n"
+                    f"- other: {p.name}: {other_names}\n"
+                    f"- other is missing base columns {missing}. "
+                    "Consider re-downloading into a fresh file."
+                )
+            extra = [c for c in other_names if c not in schema.names]
+            if extra:
+                print(f"  [merge] {p.name}: dropping extra columns {extra} to match {parquet_paths[0].name}")
 
     tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
     if tmp_out.exists():
@@ -203,6 +265,7 @@ def _merge_parquets_concat(
                 writer.write_table(tbl)
 
     tmp_out.replace(out_path)
+    _sort_parquet_by_time(out_path)
     return out_path
 
 
@@ -254,6 +317,7 @@ def _merge_parquets_concat_columns(
                 writer.write_table(tbl)
 
     tmp_out.replace(out_path)
+    _sort_parquet_by_time(out_path)
     return out_path
 
 
@@ -565,11 +629,17 @@ def fetch_mbp10_multi_venue_combined(
     datasets: Sequence[str] = ("XNAS.ITCH", "EDGX.PITCH", "BATS.PITCH"),
 ) -> Path:
     """
-    Download MBP-10 from multiple venues and combine into a single simulator-compatible file.
+    Download MBP-10 from multiple venues and consolidate into a single simulator-compatible file.
 
     The simulator expects the filename pattern `XNAS.ITCH.<DAY>.mbp-10.parquet` regardless of
     where the depth was sourced from. We therefore download each venue into temporary parquet
-    files, then concatenate into the compatibility filename.
+    files, then build one consolidated book at the compatibility filename.
+
+    This used to row-concatenate the venue files, which produced venue 1's entire session followed
+    by venue 2's and then venue 3's. That is not a consolidated book and it is not time-ordered, so
+    the Simulator's `_bisect_right(day.mbp_ts, ...)` returned meaningless positions and replay broke
+    at every venue boundary. `consolidate_mbp10` instead replays all venues in timestamp order and
+    sums resting size at equal prices -- see Data/consolidate_mbp10.py.
     """
     out_dir = Path(out_dir)
     _ensure_dir(out_dir)
@@ -606,7 +676,7 @@ def fetch_mbp10_multi_venue_combined(
                     out_path=p,
                 )
                 per_venue_tmp.append(p)
-            _merge_parquets_concat_columns(per_venue_tmp, combined, columns=mbp_cols)
+            consolidate_mbp10(per_venue_tmp, combined)
         return combined
 
     # Incremental build: only download missing symbols, merge them, then merge with the existing combined file.
@@ -634,10 +704,121 @@ def fetch_mbp10_multi_venue_combined(
             per_venue_tmp.append(p)
 
         merged_missing = td_path / f"XNAS.ITCH.{day}.mbp-10.missing.parquet"
-        _merge_parquets_concat_columns(per_venue_tmp, merged_missing, columns=mbp_cols)
+        consolidate_mbp10(per_venue_tmp, merged_missing)
+        # Row concatenation is safe here only because the two files hold disjoint symbols: each
+        # symbol's rows stay contiguous and internally sorted, which is all the Simulator needs
+        # since it reads one symbol at a time via predicate pushdown (order-preserving).
         _merge_parquets_concat_columns([combined, merged_missing], combined, columns=mbp_cols)
 
     return combined
+
+
+def build_ohlcv_1s_from_trades(
+    trades_parquet: Path,
+    out_path: Path,
+    *,
+    symbols: Sequence[str] | None = None,
+) -> Path:
+    """
+    Build `ohlcv-1s` from the trade tape, for days where the OHLCV schema was never downloaded.
+
+    The Simulator's data catalog refuses to list a day that has no OHLCV parquet, even when depth
+    and tape are both present, so such a day cannot be opened at all -- while rcbot replays it
+    happily from mbp-10 plus trades alone. Aggregating the tape locally closes that gap without
+    spending another Databento request.
+
+    The result is not byte-identical to a vendor `ohlcv-1s`: it carries only the seven columns the
+    Simulator and the derived-bar builder read, and its volume counts the prints in this file, so a
+    tape restricted to a session window yields bars restricted the same way. Prefer the vendor
+    schema when it is available.
+    """
+    cols = ["symbol", "ts_event", "price", "size"]
+    schema_names = set(pq.ParquetFile(trades_parquet).schema.names)
+    for extra in ("action", "sequence"):
+        if extra in schema_names:
+            cols.append(extra)
+    table = pq.read_table(trades_parquet, columns=cols)
+
+    for required in ("symbol", "ts_event", "price", "size"):
+        if required not in table.column_names:
+            raise ValueError(
+                f"Expected a {required!r} column in {trades_parquet.name}. "
+                f"Columns: {table.column_names}"
+            )
+
+    # The IBKR recorder writes ts_event as int64 epoch ns while Databento writes a timestamp, and
+    # both formats live in the same directory. Normalising here is what DataCatalog._ts_array_to_ns
+    # and rcbot's replay reader already do.
+    ts = table["ts_event"]
+    ts_idx = table.schema.get_field_index("ts_event")
+    if pa.types.is_integer(ts.type):
+        table = table.set_column(
+            ts_idx, "ts_event", pc.cast(pc.cast(ts, pa.int64()), pa.timestamp("ns", tz="UTC"))
+        )
+    elif pa.types.is_timestamp(ts.type):
+        if ts.type.tz is None:
+            table = table.set_column(ts_idx, "ts_event", pc.assume_timezone(ts, "UTC"))
+        elif ts.type.tz != "UTC":
+            table = table.set_column(
+                ts_idx, "ts_event", pc.cast(ts, pa.timestamp("ns", tz="UTC"))
+            )
+    else:
+        raise ValueError(f"Expected ts_event to be a timestamp or epoch-ns integer, got {ts.type}")
+
+    # 'T' is an executed print; anything else on the tape (cancels, corrections) is not volume.
+    if "action" in table.column_names:
+        table = table.filter(pc.equal(table["action"], "T"))
+
+    if symbols is not None:
+        sym_set = set(symbols)
+        mask = pa.array([s in sym_set for s in table["symbol"].to_pylist()])
+        table = table.filter(mask)
+
+    # Ties on ts_event are common -- a sweep prints several venues at the same nanosecond -- so the
+    # open and close of a second are only well defined once the rows are ordered by sequence too.
+    sort_keys = [("symbol", "ascending"), ("ts_event", "ascending")]
+    if "sequence" in table.column_names:
+        sort_keys.append(("sequence", "ascending"))
+    table = pc.take(table, pc.sort_indices(table, sort_keys=sort_keys))
+
+    ts_ns = pc.cast(table["ts_event"], pa.int64())
+    one_sec = pa.scalar(1_000_000_000, pa.int64())
+    # pyarrow.compute has no floor_divide in some builds; timestamps here are non-negative, so
+    # integer division is floor division. Same reasoning as build_bars_from_ohlcv_1s.
+    table = table.append_column("_row", pa.array(range(table.num_rows), type=pa.int64()))
+    table = table.append_column(
+        "_second_ns", pc.multiply(pc.divide(ts_ns, one_sec), one_sec)
+    )
+
+    agg = (
+        table.group_by(["symbol", "_second_ns"])
+        .aggregate([("price", "max"), ("price", "min"), ("size", "sum"), ("_row", "min"), ("_row", "max")])
+        .rename_columns(["symbol", "_second_ns", "high", "low", "volume", "_row_min", "_row_max"])
+    )
+
+    # Positional lookup rather than a join: pyarrow's hash join does not preserve row order above
+    # roughly 32k rows, which once silently paired every bar's open with another symbol's close.
+    # `_row` is an index into the sorted table, so taking by it is exact by construction.
+    price_col = table["price"]
+    opens = pc.take(price_col, agg["_row_min"])
+    closes = pc.take(price_col, agg["_row_max"])
+
+    out = pa.table(
+        {
+            "symbol": agg["symbol"],
+            "ts_event": pc.cast(agg["_second_ns"], pa.timestamp("ns", tz="UTC")),
+            "open": pc.cast(opens, pa.float64()),
+            "high": pc.cast(agg["high"], pa.float64()),
+            "low": pc.cast(agg["low"], pa.float64()),
+            "close": pc.cast(closes, pa.float64()),
+            "volume": pc.cast(agg["volume"], pa.uint64()),
+        }
+    )
+    # The Simulator binary-searches the timestamp column, so it must arrive sorted.
+    out = pc.take(out, pc.sort_indices(out, sort_keys=[("symbol", "ascending"), ("ts_event", "ascending")]))
+
+    _write_parquet_atomic(out, out_path)
+    return out_path
 
 
 def build_bars_from_ohlcv_1s(
@@ -783,6 +964,14 @@ def build_bars_from_ohlcv_1s(
     )
     if not all(keep_mask):
         out = out.filter(pa.array(keep_mask))
+
+    # group_by().aggregate() makes no promise about output order, and Acero parallelizes above a
+    # few tens of thousands of rows, so bars come back shuffled once a day is busy enough. The
+    # Simulator binary-searches this column and repairs disorder at load time with a warning; sort
+    # here so it never has to. Small inputs happened to come out ordered, which hid this.
+    out = pc.take(
+        out, pc.sort_indices(out, sort_keys=[("symbol", "ascending"), ("ts", "ascending")])
+    )
 
     _write_parquet_atomic(out, out_path)
     return out_path

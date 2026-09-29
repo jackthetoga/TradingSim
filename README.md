@@ -22,6 +22,7 @@ Lookahead bias is treated as a correctness bug, not a nicety.
 | `Data/download_news.py` | Fetches session news (Polygon / Benzinga / synthetic) to parquet |
 | `Data/record_ibkr.py` | Records live IBKR data in the same on-disk format |
 | `Configs/` | Persisted layout, hotkeys, commands and simulator settings |
+| `botruns/` | Backtests exported from rcbot, drawn on the chart by the Bot window |
 
 ## Install
 
@@ -38,6 +39,14 @@ For the frontend lint/test harness (optional, Node 18+):
 ```bash
 npm install
 ```
+
+The charting engine (TradingView Lightweight Charts) is vendored at a pinned version in
+`Simulator/static/` and served from the app, so the simulator works offline and its behaviour does
+not change without a code change. It was previously pulled from an unversioned CDN URL, which meant
+the library could jump major version underneath a running install — v5 removed
+`addCandlestickSeries()` and `setMarkers()` — and, because a cross-origin script's exceptions are
+reported to `window.onerror` as a bare `"Script error."`, every chart failure was unreadable. To
+upgrade, replace the file and re-check the version shims in `tvInit`.
 
 ## Run
 
@@ -98,12 +107,84 @@ abstraction. Configurable in `Configs/settings.json`:
   live.
 - **Risk gates** — buying power and shorting permission are re-checked at fill time, not just at
   order entry, so a resting order cannot bypass a limit that has since been breached.
+- **Daily max loss lockout** — optional. Once realized P&L hits the cap, only orders that reduce
+  an existing position are accepted: you can always flatten, never add risk.
+- **Hide P&L** — optional chart-reading drill: masks the dollar P&L columns in Positions and
+  History while a position is worked; the practice summary still shows the real numbers.
+
+## Practice sessions
+
+The **Practice Session** window turns a sitting into a measured drill:
+
+- **Start/End Session** — every fill, day load and tag is journaled server-side to
+  `practicesessions/<id>/events.jsonl` (survives refreshes and crashes). Ending the session
+  computes combined stats across every ticker traded: win rate, profit factor, avg win/loss,
+  fees, an equity curve, and per-symbol and per-tag breakdowns.
+- **Discipline metrics** — revenge trades (re-entry within 90 s of a losing exit), average hold
+  of winners vs losers, and worst losing streak. These measure the trader, not the trades.
+- **Tag last trade** — one click attributes the most recent trade to a setup (`micro-pb`,
+  `hod-break`, custom text…), so per-setup expectancy accumulates over time.
+- **Coach** — the summary compares your entries against rcbot's emitted candidates for the same
+  sessions: setups taken vs missed, average entry delay after the trigger, and off-script entries.
+- Your own fills draw as blue/amber arrows on the charts (toggleable), alongside any bot overlay.
+
+## Blind days (anti-memorization)
+
+**Blind Day** in the top bar loads a random session with the identity hidden. The server picks a
+day (weighted toward days you previously lost on, then never-played days), hands the browser an
+alias symbol like `SIM-K4Q7` plus a fake calendar day, and keeps the real mapping to itself:
+
+- **The page never receives the real ticker or date.** Every data endpoint resolves the alias
+  server-side and shifts all timestamps by a whole number of weeks (DST-checked, weekday and
+  time-of-day preserved exactly), so charts, tape, clock and URL all show the fake day.
+- **Start-time jitter** — the session begins 0–10 min after the first bar, so even a memorized
+  opening print cannot anchor the day.
+- **News is suppressed** (headlines name the company) and error messages are redacted.
+- **The clock is one-way**: Symbol/Day/Time are locked and Load/Skip-to-End disabled, so a bad
+  entry cannot be rewound and untaken. Play, Pause and Next Setup are the only controls.
+- The identity is revealed when the practice session ends (or via **Exit Blind**).
+
+## Next Setup
+
+**Next Setup** in the top bar jumps the replay to ~90 s before the next candidate detected by the
+newest exported bot run covering the session (`/api/next_setup`), so dead tape between setups is
+skipped without seeing the future. It works during blind days too — the response speaks the blind
+clock and names only the detector.
+
+## Replaying a bot backtest
+
+The **Bot** window overlays a backtest from the sibling `RCTrader` repo onto the replay, so
+a decision can be watched rather than read off a P&L table.
+
+In RCTrader, `python -m rcbot export` writes `botruns/<run_id>/<day>.<symbol>.json`, one
+file per session plus an `index.json`. Here, load any session, open **Bot**, and pick the
+run:
+
+- **entries & exits** — arrows on the candles at each fill, coloured by side, with the
+  bailout exits distinguished from stop-outs.
+- **rejected setups** — a grey dot for every structure the detectors found and the gates
+  refused, labelled with the gates that blocked it. Off by default; a session has around a
+  hundred of them.
+- **clicking a row** rewinds the replay to a minute before that structure, so it can be
+  watched forming at any speed.
+- **run-wide review** — Previous/Next walks every taken trade across the run, automatically
+  switching symbol and day. Before loads one minute before the setup; After loads beyond the
+  exit. Notes save to `botruns/<run_id>/reviews.jsonl` and survive re-export.
+- **near misses** — a separate queue contains untaken candidates blocked by only one or two
+  actual factors, including detector gates and later regime/risk/governor refusals.
+
+Both toggles govern the chart and the table together. `/api/botruns` lists exported runs and
+`/api/botrun?run=&symbol=&day=` returns one session; the run id is validated against a
+character allow-list before it reaches the filesystem. `/api/botreviews?run=` returns the
+run-wide queues and the same-origin `POST /api/botreviews` atomically upserts review notes.
+Runs exported before schema version 2 should be re-exported to expose complete post-detector
+near-miss reasons.
 
 ## Tests
 
 ```bash
-python -m pytest tests/ -q   # 93 tests: bar building, lookahead, API validation, Data/ pipeline
-npm run check                # ESLint + 33 frontend tests (positions, orders, costs)
+python -m pytest tests/ -q   # bar building, lookahead, API validation, practice/blind sessions, Data/ pipeline
+npm run check                # ESLint + frontend tests (positions, orders, costs, risk rails, markers)
 ```
 
 The frontend is one large inlined JavaScript string inside `Simulator/Simulator.py`, so
@@ -127,3 +208,12 @@ Behaviours that are load-bearing and covered by tests:
   mismatched OHLC fields across symbols on larger files.
 - **Writes are atomic.** Data files and config saves are written to a temp file and renamed, so an
   interrupted run cannot leave a truncated parquet where already-paid-for data used to be.
+- **On-disk rows are ascending by (symbol, timestamp).** Incremental downloads merge by
+  concatenation, so a day file rebuilt over several runs held one sorted run per run. Nothing
+  detected this: every consumer binary-searches those arrays, and a bisect over concatenated runs
+  returns a plausible-looking wrong answer — the wrong window, more bars than were requested, and a
+  descending timestamp that makes Lightweight Charts throw from inside its paint pass. The merge now
+  sorts on write and the simulator re-sorts on load, so pre-existing files are repaired in place.
+- **Every series on a chart is built from the same bar list.** Series share one time scale, so a
+  timestamp present in the volume or indicator series but missing from the candlestick series forces
+  a whitespace point into the candlestick series, which the library's bar colorer then dereferences.

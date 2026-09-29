@@ -115,6 +115,15 @@ def fetch_daily_bars(
         start=start,
         end=end_excl,
     )
+    # ALL_SYMBOLS responses carry NO embedded instrument_id->symbol mappings in the DBN
+    # metadata (explicit-symbol requests do), so `to_df(map_symbols=True)` silently yields an
+    # all-null `symbol` column. Every groupby/join downstream then runs on NaN keys and every
+    # momentum metric comes out NaN — the scanner returns zero candidates on any day with any
+    # thresholds, which is how the first Tier-2 run burned 30 scans finding nothing.
+    # `request_symbology` is a metadata API call (not billed data); inserting it makes the
+    # mapping work exactly as it does for explicit-symbol requests.
+    if not data.mappings:
+        data.insert_symbology_json(data.request_symbology(client))
     df = data.to_df(price_type="float")
     if df.empty:
         raise RuntimeError(
@@ -129,6 +138,12 @@ def fetch_daily_bars(
         raise RuntimeError(
             "Daily bars are missing a 'symbol' column (symbol mapping failed). "
             f"Got: {list(df.columns)}"
+        )
+    if df["symbol"].isna().all():
+        # Fail loudly rather than scan a frame whose per-symbol joins can only produce NaN.
+        raise RuntimeError(
+            "Daily bars have an all-null 'symbol' column: instrument_id->symbol mapping "
+            "failed even after requesting symbology. Do not trust a 0-candidate result."
         )
 
     ts = pd.to_datetime(df["ts_event"], utc=True)
@@ -161,11 +176,15 @@ def compute_metrics(df: pd.DataFrame, *, day: str, lookback_days: int) -> pd.Dat
     res = target.join(avg_vol).join(prior_close)
 
     # Metrics (guard against div-by-zero -> NaN, which fails the >= filters cleanly).
-    pc = res["prior_close"].replace(0, pd.NA)
+    # float("nan"), not pd.NA: pd.NA infects the arithmetic into object-dtype columns, and
+    # object columns crash numpy ufuncs downstream (rank_candidates' log1p) and silently
+    # disable vectorised comparisons.
+    nan = float("nan")
+    pc = res["prior_close"].astype(float).replace(0, nan)
     res["gap_pct"] = (res["open"] - pc) / pc * 100.0
     res["change_pct"] = (res["close"] - pc) / pc * 100.0
-    res["intraday_pct"] = (res["high"] - res["open"]) / res["open"].replace(0, pd.NA) * 100.0
-    res["rel_vol"] = res["volume"] / res["avg_vol"].replace(0, pd.NA)
+    res["intraday_pct"] = (res["high"] - res["open"]) / res["open"].astype(float).replace(0, nan) * 100.0
+    res["rel_vol"] = res["volume"] / res["avg_vol"].astype(float).replace(0, nan)
     res["dollar_vol"] = res["close"] * res["volume"]
 
     return res.reset_index()
@@ -305,10 +324,12 @@ def write_candidates_csv(res: pd.DataFrame, out_path: Path, day: str) -> None:
     out = res[cols].copy()
     out.insert(0, "day", day)
     # Round float metrics for readability without touching volume/shares.
-    for c in ("close", "change_pct", "gap_pct", "intraday_pct", "rel_vol", "dollar_vol",
-              "prior_close", "open", "high", "low"):
-        if c in out.columns:
-            out[c] = out[c].round(4)
+    # Guard on len: an all-filtered day yields object-dtype empty columns, which .round rejects.
+    if len(out):
+        for c in ("close", "change_pct", "gap_pct", "intraday_pct", "rel_vol", "dollar_vol",
+                  "prior_close", "open", "high", "low"):
+            if c in out.columns:
+                out[c] = out[c].round(4)
     out.to_csv(out_path, index=False)
 
 
@@ -430,7 +451,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"Scanning {args.dataset} daily bars for {args.day} (lookback {args.lookback_days}d)...")
     df = fetch_daily_bars(client, day=args.day, lookback_days=args.lookback_days, dataset=args.dataset)
     res = compute_metrics(df, day=args.day, lookback_days=args.lookback_days)
-    print(f"Universe with prior-day baseline: {len(res)} symbols")
+    # Count symbols whose baseline actually joined; len(res) alone reported 12k "with baseline"
+    # while every prior_close was NaN (the all-null-symbol failure this scanner shipped with).
+    with_base = int(res["prior_close"].notna().sum())
+    print(f"Universe: {len(res)} symbols on {args.day}, {with_base} with prior-day baseline")
+    if with_base == 0:
+        raise RuntimeError(
+            "No symbol has a prior-day baseline — the history join is broken (all metrics "
+            "would be NaN and every candidate filtered). Aborting instead of writing 0 rows."
+        )
 
     res = apply_filters(res, filters, float_df=float_df, keep_unknown_float=args.keep_unknown_float)
     res = rank_candidates(res, by=args.rank)

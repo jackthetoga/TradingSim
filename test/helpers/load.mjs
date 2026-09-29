@@ -53,10 +53,40 @@ function extractFunction(src, name) {
 }
 
 /**
+ * Extracts a top-level `const <name> = <literal>;` by brace/bracket matching.
+ *
+ * Pulling these from source rather than restating them in the test keeps lookup tables like the
+ * timeframe map from drifting away from the values the app actually uses.
+ */
+function extractConst(src, name) {
+  const re = new RegExp(`(?:^|\\n)const\\s+${name}\\s*=`, 'g');
+  const m = re.exec(src);
+  if (!m) throw new Error(`const ${name} not found in extracted frontend`);
+  const start = m.index + (m[0].startsWith('\n') ? 1 : 0);
+  let i = src.indexOf('=', start) + 1;
+  while (i < src.length && /\s/.test(src[i])) i++;
+  const opener = src[i];
+  const closer = { '{': '}', '[': ']' }[opener];
+  if (!closer) {
+    const end = src.indexOf(';', i);
+    return src.slice(start, end + 1);
+  }
+  let depth = 0;
+  for (let j = i; j < src.length; j++) {
+    if (src[j] === opener) depth++;
+    else if (src[j] === closer) {
+      depth--;
+      if (depth === 0) return src.slice(start, j + 1) + ';';
+    }
+  }
+  throw new Error(`unbalanced literal while extracting const ${name}`);
+}
+
+/**
  * Builds a sandbox containing the requested functions plus the mutable module state they read.
  * Returns the sandbox so tests can inspect `positions`, `orders`, etc. directly.
  */
-export function loadTradingCore(names, { settings = {} } = {}) {
+export function loadTradingCore(names, { settings = {}, consts = [] } = {}) {
   const src = frontendSource();
   const defaults = {
     version: 1,
@@ -100,7 +130,10 @@ export function loadTradingCore(names, { settings = {} } = {}) {
     NaN,
   };
 
-  const code = names.map((n) => extractFunction(src, n)).join('\n\n');
+  const code = [
+    ...consts.map((n) => extractConst(src, n)),
+    ...names.map((n) => extractFunction(src, n)),
+  ].join('\n\n');
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox, { filename: 'frontend-extract.js' });
   return sandbox;

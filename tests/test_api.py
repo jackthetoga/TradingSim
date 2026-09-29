@@ -149,6 +149,127 @@ def test_tfs_with_no_recognized_timeframe_is_refused(client) -> None:
     assert "timeframe" in r.json()["detail"]
 
 
+# ---------------- seek bounds (skip to end of data) ----------------
+
+NS = 1_000_000_000
+
+
+def _loaded_day(**overrides):
+    """A minimal LoadedDay; a test overrides only the series it cares about."""
+    base = dict(
+        symbol="AAA",
+        day="2025-01-02",
+        data_dir=Path("."),
+        tz_name="America/New_York",
+        tf="1s",
+        mbp_ts=[],
+        bid_px=[],
+        bid_sz=[],
+        ask_px=[],
+        ask_sz=[],
+        trd_ts=[],
+        trd_px=[],
+        trd_sz=[],
+        ohl_ts=[i * NS for i in range(10)],
+        ohl_o=[1.0] * 10,
+        ohl_h=[1.0] * 10,
+        ohl_l=[1.0] * 10,
+        ohl_c=[1.0] * 10,
+        ohl_v=[1] * 10,
+    )
+    base.update(overrides)
+    return Simulator.LoadedDay(**base)
+
+
+def test_seekable_end_is_the_last_bar_when_the_tape_runs_past_it() -> None:
+    """
+    The bug this guards: book and tape rows outlive the final OHLCV bar, so seeking to bounds()'s
+    high -- what "skip to end" would naively target -- was outside the chart range and 400'd.
+    """
+    day = _loaded_day(trd_ts=[5 * NS, 50 * NS], trd_px=[1.0, 1.0], trd_sz=[1, 1])
+    assert day.bounds()[1] == 50 * NS
+    assert Simulator._seekable_end_ns(day) == day.ohl_ts[-1]
+
+
+def test_seekable_end_is_loadable_by_resolve_effective_ts() -> None:
+    """Whatever the helper returns must survive the range check /api/snapshot applies."""
+    day = _loaded_day(mbp_ts=[0, 99 * NS], bid_px=[[]] * 2, bid_sz=[[]] * 2, ask_px=[[]] * 2, ask_sz=[[]] * 2)
+    end = Simulator._seekable_end_ns(day)
+    effective, _warn = Simulator._resolve_effective_ts(day, end)
+    assert effective == end
+
+
+def test_seekable_end_is_the_last_bar_when_bars_outlast_the_tape() -> None:
+    day = _loaded_day(trd_ts=[NS], trd_px=[1.0], trd_sz=[1])
+    assert Simulator._seekable_end_ns(day) == 9 * NS
+
+
+def test_seekable_end_is_none_without_bars() -> None:
+    day = _loaded_day(ohl_ts=[], ohl_o=[], ohl_h=[], ohl_l=[], ohl_c=[], ohl_v=[])
+    assert Simulator._seekable_end_ns(day) is None
+
+
+# ---------------- partial-depth books (recorded sessions) ----------------
+#
+# A recorded session writes null for depth levels the venue never published, and IB routinely
+# shows fewer than 10 on a thin small cap. pyarrow reads a nullable int column back as float64
+# with NaN in the holes, and `int(nan)` raised, so /api/snapshot 500'd and a recorded day could
+# not be opened at all.
+
+NAN = float("nan")
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, 0),
+        (NAN, 0),
+        (100, 100),
+        (100.0, 100),
+        (100.7, 100),
+        ("nonsense", 0),
+    ],
+)
+def test_size_to_int_treats_missing_levels_as_no_shares(value, expected) -> None:
+    assert Simulator._size_to_int(value) == expected
+
+
+def _partial_ladder():
+    """Two real levels, eight never published."""
+    px = [5.00, 4.99] + [NAN] * 8
+    sz = [100, 200] + [NAN] * 8
+    return px, sz
+
+
+def test_a_book_with_unpublished_levels_does_not_crash_the_snapshot() -> None:
+    bid_px, bid_sz = _partial_ladder()
+    ask_px, ask_sz = _partial_ladder()
+    day = _loaded_day(
+        mbp_ts=[10 * NS],
+        bid_px=[bid_px], bid_sz=[bid_sz],
+        ask_px=[ask_px], ask_sz=[ask_sz],
+    )
+
+    ts, book = Simulator._book_at_or_before(day, 20 * NS)
+
+    assert ts == 10 * NS
+    assert book["bids"][0] == [5.00, 100]
+    assert book["bids"][1] == [4.99, 200]
+    # An absent level is reported the same way the empty-book branch reports one.
+    assert book["bids"][2:] == [[None, 0]] * 8
+    assert book["asks"][2:] == [[None, 0]] * 8
+
+
+def test_metadata_exposes_the_seekable_end(client, monkeypatch) -> None:
+    day = _loaded_day(trd_ts=[50 * NS], trd_px=[1.0], trd_sz=[1])
+    monkeypatch.setattr(Simulator, "_load_day", lambda *a, **k: day)
+    r = client.get("/api/metadata", params={"symbol": "AAA", "day": "2025-01-02"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["end_ns"] == 50 * NS
+    assert body["seekable_end_ns"] == 9 * NS
+
+
 # ---------------- inlined config JSON ----------------
 
 def test_inlined_config_cannot_break_out_of_the_script_element() -> None:
@@ -232,6 +353,179 @@ def test_atomic_json_write_preserves_the_old_file_when_serialization_fails(tmp_p
     # The previously good config must survive a failed write.
     assert json.loads(target.read_text()) == {"good": True}
     assert not list(tmp_path.glob("*.tmp"))
+
+
+# ---------------- bot trade reviews ----------------
+
+def _write_bot_review_run(tmp_path: Path, *, schema_version: int = 2) -> Path:
+    root = tmp_path / "botruns"
+    run_dir = root / "review-run"
+    run_dir.mkdir(parents=True)
+    day, symbol = "2025-01-02", "AAA"
+    (run_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "run_id": "review-run",
+                "schema_version": schema_version,
+                "sessions": [{"day": day, "symbol": symbol, "trades": 1}],
+            }
+        )
+    )
+    (run_dir / f"{day}.{symbol}.json").write_text(
+        json.dumps(
+            {
+                "run_id": "review-run",
+                "day": day,
+                "symbol": symbol,
+                "trades": [
+                    {
+                        "candidate_id": "c-trade",
+                        "entry_ts_ns": 200_000_000_000,
+                        "held_seconds": 5.5,
+                        "pnl": 42.0,
+                        "realized_r": 1.2,
+                        "reason": "target_2",
+                    }
+                ],
+                "fills": [],
+                "candidates": [
+                    {
+                        "candidate_id": "c-trade",
+                        "ts_ns": 200_000_000_000,
+                        "detector": "micropullback",
+                        "outcome": "emitted",
+                        "blocking_factors": [],
+                    },
+                    {
+                        "candidate_id": "c-one",
+                        "ts_ns": 300_000_000_000,
+                        "detector": "level_break",
+                        "outcome": "rejected",
+                        "failed_gates": ["green_light"],
+                        "blocking_factors": ["green_light"],
+                    },
+                    {
+                        "candidate_id": "c-two",
+                        "ts_ns": 400_000_000_000,
+                        "detector": "hod_break",
+                        "outcome": "emitted",
+                        "failed_gates": [],
+                        "blocking_factors": ["regime_gate", "max_open_positions"],
+                    },
+                    {
+                        "candidate_id": "c-three",
+                        "ts_ns": 500_000_000_000,
+                        "detector": "new_high",
+                        "outcome": "rejected",
+                        "failed_gates": ["a", "b", "c"],
+                        "blocking_factors": ["a", "b", "c"],
+                    },
+                ],
+            }
+        )
+    )
+    return root
+
+
+def test_bot_reviews_lists_trades_and_one_or_two_factor_near_misses(
+    client, monkeypatch, tmp_path: Path
+) -> None:
+    root = _write_bot_review_run(tmp_path)
+    monkeypatch.setattr(Simulator, "_botruns_root", lambda: root)
+
+    r = client.get("/api/botreviews", params={"run": "review-run"})
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["complete_blocking_factors"] is True
+    assert [(x["candidate_id"], x["item_type"]) for x in body["items"]] == [
+        ("c-trade", "trade"),
+        ("c-one", "near_miss"),
+        ("c-two", "near_miss"),
+    ]
+    trade = body["items"][0]
+    assert trade["before_ts_ns"] == 140_000_000_000
+    assert trade["after_ts_ns"] == 265_500_000_000
+
+
+def test_bot_reviews_old_exports_fall_back_to_failed_gates(
+    client, monkeypatch, tmp_path: Path
+) -> None:
+    root = _write_bot_review_run(tmp_path, schema_version=1)
+    session_path = root / "review-run" / "2025-01-02.AAA.json"
+    session = json.loads(session_path.read_text())
+    for candidate in session["candidates"]:
+        candidate.pop("blocking_factors", None)
+    session_path.write_text(json.dumps(session))
+    monkeypatch.setattr(Simulator, "_botruns_root", lambda: root)
+
+    r = client.get("/api/botreviews", params={"run": "review-run"})
+
+    assert r.status_code == 200
+    assert r.json()["complete_blocking_factors"] is False
+    ids = [x["candidate_id"] for x in r.json()["items"]]
+    assert ids == ["c-trade", "c-one"]
+
+
+def test_bot_review_save_upserts_one_atomic_jsonl_row(
+    client, monkeypatch, tmp_path: Path
+) -> None:
+    root = _write_bot_review_run(tmp_path)
+    monkeypatch.setattr(Simulator, "_botruns_root", lambda: root)
+
+    for note in ("First thought", "Updated thought"):
+        r = client.post(
+            "/api/botreviews",
+            json={"run": "review-run", "candidate_id": "c-trade", "note": note},
+        )
+        assert r.status_code == 200
+
+    path = root / "review-run" / "reviews.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["candidate_id"] == "c-trade"
+    assert rows[0]["note"] == "Updated thought"
+    assert not (root / "review-run" / "reviews.jsonl.tmp").exists()
+    read_back = client.get("/api/botreviews", params={"run": "review-run"}).json()
+    assert read_back["items"][0]["review"]["note"] == "Updated thought"
+
+
+def test_bot_review_write_validates_origin_and_membership(
+    client, monkeypatch, tmp_path: Path
+) -> None:
+    root = _write_bot_review_run(tmp_path)
+    monkeypatch.setattr(Simulator, "_botruns_root", lambda: root)
+    payload = {"run": "review-run", "candidate_id": "c-trade", "note": "x"}
+
+    cross_origin = client.post(
+        "/api/botreviews", json=payload, headers={"Origin": "http://evil.example"}
+    )
+    missing = client.post(
+        "/api/botreviews",
+        json={**payload, "candidate_id": "c-does-not-exist"},
+    )
+
+    assert cross_origin.status_code == 403
+    assert missing.status_code == 404
+
+
+def test_bot_review_write_rejects_traversal_and_oversized_notes(
+    client, monkeypatch, tmp_path: Path
+) -> None:
+    root = _write_bot_review_run(tmp_path)
+    monkeypatch.setattr(Simulator, "_botruns_root", lambda: root)
+
+    traversal = client.post(
+        "/api/botreviews",
+        json={"run": "../../etc", "candidate_id": "c-trade", "note": "x"},
+    )
+    oversized = client.post(
+        "/api/botreviews",
+        json={"run": "review-run", "candidate_id": "c-trade", "note": "x" * 100_001},
+    )
+
+    assert traversal.status_code == 400
+    assert oversized.status_code == 400
 
 
 # ---------------- caches are bounded ----------------

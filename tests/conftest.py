@@ -24,6 +24,7 @@ _WANTED = (
     "_TF_NS",
     "LoadedDay",
     "_price_to_float",
+    "_size_to_int",
     "_bisect_left",
     "_bisect_right",
     "_gapfill_ohlcv",
