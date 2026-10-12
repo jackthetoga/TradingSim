@@ -58,6 +58,23 @@ HOST=0.0.0.0 PORT=9000 python Simulator/Simulator.py
 The server reads sessions from `./databento_out` by default. Point it elsewhere with the `data_dir`
 query parameter; paths are validated and confined, so it will refuse to escape the project root.
 
+### React UI (`web/`)
+
+A rebuilt frontend in React lives in `web/` and talks to the same API. Build it once and the server
+serves it at `/app` (the original UI stays at `/`):
+
+```bash
+cd web && npm install && npm run build     # then open http://127.0.0.1:8000/app
+npm run dev                                # hot-reload dev server on :5173, proxies /api to :8000
+npm test                                   # engine unit tests
+```
+
+The replay and execution engine is ported module by module into `web/src/engine/` and kept out of
+React state (components subscribe to named topics), so the stream's hot path never allocates a React
+update per event. Settings, hotkeys and DAS commands are read from and saved to the same
+`Configs/` files as the legacy UI. Popout windows and the free-form window layout editor are not
+ported; the React UI uses a fixed, resizable three-column workspace instead.
+
 ## Getting data
 
 API keys are read from the environment or a key file (`Data/.databento_key`, `Data/.polygon_key`,

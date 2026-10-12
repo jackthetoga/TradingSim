@@ -8665,6 +8665,29 @@ def _require_same_origin(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Could not verify request origin") from None
 
 
+WEB_DIST_DIR = PROJECT_ROOT / "web" / "dist"
+
+
+@APP.get("/app")
+@APP.get("/app/{path:path}")
+def react_app(path: str = ""):
+    """The React UI (build it with `npm run build` in web/). Unknown paths fall back to index.html."""
+    from fastapi.responses import FileResponse
+
+    root = WEB_DIST_DIR.resolve()
+    index_file = root / "index.html"
+    if not index_file.is_file():
+        return HTMLResponse(
+            "<p>The React UI is not built yet. Run <code>npm install && npm run build</code> in <code>web/</code>.</p>",
+            status_code=404,
+        )
+    if path:
+        target = (root / path).resolve()
+        if target.is_file() and root in target.parents:
+            return FileResponse(target)
+    return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+
+
 @APP.get("/")
 def index():
     # Inject disk-backed config objects into the served HTML (so UI starts in a consistent state).
