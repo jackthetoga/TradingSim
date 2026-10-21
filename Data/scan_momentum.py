@@ -48,6 +48,9 @@ import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Optional, Sequence
 
 import pandas as pd
@@ -388,7 +391,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--rank", default="change", choices=["change", "gap", "relvol", "score"])
     p.add_argument("--top-n", type=int, default=10, help="How many candidates to keep / download.")
     p.add_argument("--out-csv", default="", help="Candidate CSV path (default: <out-dir>/momentum_candidates.<day>.csv).")
-    p.add_argument("--out-dir", default="./databento_out", help="Where intraday parquet is written.")
+    p.add_argument("--out-dir", default=str(datapaths.DATABENTO_OUT), help="Where intraday parquet is written.")
     p.add_argument("--estimate-cost", action="store_true", help="Print Databento cost estimate for the scan request.")
 
     # Download orchestration

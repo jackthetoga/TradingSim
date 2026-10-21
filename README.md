@@ -8,6 +8,16 @@ occurred, so you can rehearse entries and exits with realistic quotes, queues an
 The design goal is that **nothing on screen is information you could not have had at that moment**.
 Lookahead bias is treated as a correctness bug, not a nicety.
 
+## Where data lives
+
+All data lives outside the checkout, in `~/Documents/TradingData/TradingSim/` (override the root
+with the `TRADING_DATA_DIR` environment variable; `datapaths.py` is the single source of truth, and
+RCTrader's `rcbot/paths.py` mirrors it). Everywhere this README and the script docstrings say
+`databento_out/`, `botruns/`, `practicesessions/`, `databento_test/`, `vendor_ohlcv_backup/`,
+`Data/float.csv`, `Data/downloaded_pairs.*.csv` or `Data/ross_*`, read it as relative to that
+folder. The `Data/*.py` scripts stay in the repo. API keys (`.env`, `Data/.databento_key`) stay in
+the checkout and are git-ignored.
+
 ## Layout
 
 | Path | Purpose |
@@ -23,6 +33,8 @@ Lookahead bias is treated as a correctness bug, not a nicety.
 | `Data/record_ibkr.py` | Records live IBKR data in the same on-disk format |
 | `Configs/` | Persisted layout, hotkeys, commands and simulator settings |
 | `botruns/` | Backtests exported from rcbot, drawn on the chart by the Bot window |
+| `Data/ross_lta/` | Ross Cameron labeled setup examples and skip decisions from the Live Trading Archive, exported from RCTrader (see its README) |
+| `Data/ross_replays/` | The Ross drill's trades (`ross_replays.json`, built by `tools/build_ross_replays.py`) and `ross_video_trades.json`: his trades on downloaded days checked frame by frame in his videos (entry second, size, each sale and why, his notes, exit rationale), with the frames under `frames/` |
 
 ## Install
 
@@ -55,8 +67,25 @@ python Simulator/Simulator.py                      # http://127.0.0.1:8000
 HOST=0.0.0.0 PORT=9000 python Simulator/Simulator.py
 ```
 
-The server reads sessions from `./databento_out` by default. Point it elsewhere with the `data_dir`
+The server reads sessions from `~/Documents/TradingData/TradingSim/databento_out` by default. Point it elsewhere with the `data_dir`
 query parameter; paths are validated and confined, so it will refuse to escape the project root.
+
+### React UI (`web/`)
+
+A rebuilt frontend in React lives in `web/` and talks to the same API. Build it once and the server
+serves it at `/app` (the original UI stays at `/`):
+
+```bash
+cd web && npm install && npm run build     # then open http://127.0.0.1:8000/app
+npm run dev                                # hot-reload dev server on :5173, proxies /api to :8000
+npm test                                   # engine unit tests
+```
+
+The replay and execution engine is ported module by module into `web/src/engine/` and kept out of
+React state (components subscribe to named topics), so the stream's hot path never allocates a React
+update per event. Settings, hotkeys and DAS commands are read from and saved to the same
+`Configs/` files as the legacy UI. Popout windows and the free-form window layout editor are not
+ported; the React UI uses a fixed, resizable three-column workspace instead.
 
 ## Getting data
 
@@ -68,7 +97,7 @@ Download a single session:
 ```bash
 export DATABENTO_API_KEY=...
 python Data/download_day_databento.py --day 2026-01-13 --symbols IOTR \
-    --start-time 07:00:00 --end-time 20:00:00 --out-dir ./databento_out
+    --start-time 07:00:00 --end-time 20:00:00 --out-dir ~/Documents/TradingData/TradingSim/databento_out
 ```
 
 Screen for candidates and download the winners in one pass:
@@ -76,7 +105,7 @@ Screen for candidates and download the winners in one pass:
 ```bash
 python Data/run_pipeline.py --day 2026-01-13 \
     --min-change-pct 20 --min-rel-vol 5 --max-price 20 \
-    --max-float 20000000 --float-csv Data/float.csv \
+    --max-float 20000000 --float-csv ~/Documents/TradingData/TradingSim/Data/float.csv \
     --top-n 5 --download
 ```
 

@@ -6,7 +6,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 import shutil
 import tempfile
 from typing import Sequence
@@ -340,7 +344,7 @@ def fetch_to_parquet_incremental(
     """
     desired = list(dict.fromkeys(symbols))  # stable unique
     if overwrite or not out_path.exists():
-        return fetch_to_parquet(
+        fetch_to_parquet(
             client,
             dataset=dataset,
             schema=schema,
@@ -349,6 +353,9 @@ def fetch_to_parquet_incremental(
             end=end,
             out_path=out_path,
         )
+        # Databento delivers in receive order; on consolidated feeds ts_event can step back a few ms.
+        _sort_parquet_by_time(out_path)
+        return out_path
 
     existing = _existing_symbols_in_parquet(out_path)
     missing = [s for s in desired if s not in existing]
@@ -1004,11 +1011,25 @@ def build_5m_bars_from_ohlcv_1s(
     return build_bars_from_ohlcv_1s(ohlcv_1s_parquet, out_path, freq="5min", tz=tz, symbols=symbols)
 
 
+# Databento history starts here for every dataset this downloader uses.
+DATABENTO_HISTORY_START = "2018-05-01"
+# XNAS.BASIC (Nasdaq Basic: Nasdaq plus the FINRA/Nasdaq TRF, close to a consolidated tape) starts
+# here. Earlier days fall back to XNAS.ITCH trades: Nasdaq's own prints only, so volume is a
+# fraction of the consolidated tape and off-exchange prints are missing.
+XNAS_BASIC_START = "2024-07-01"
+
+
+def trades_dataset_for(day: str) -> str:
+    if day < DATABENTO_HISTORY_START:
+        raise ValueError(f"{day}: Databento has no equities history before {DATABENTO_HISTORY_START}")
+    return "XNAS.BASIC" if day >= XNAS_BASIC_START else "XNAS.ITCH"
+
+
 def download_day(
     *,
     day: str,                  # "YYYY-MM-DD" (treated as US/Eastern session date)
     symbols: Sequence[str],
-    out_dir: str = "./databento_out",
+    out_dir: str = str(datapaths.DATABENTO_OUT),
     window: SessionWindow = SessionWindow(),
     download_trades: bool = True,
     download_ohlcv1s: bool = True,
@@ -1034,10 +1055,9 @@ def download_day(
     bars1m_path = out / f"EQUS.MINI.{day}.ohlcv-1m.parquet"
     bars5m_path = out / f"EQUS.MINI.{day}.ohlcv-5m.parquet"
     if download_trades:
-        # Per user requirement: trades from XNAS.BASIC only (no fallback).
         fetch_to_parquet_incremental(
             client,
-            dataset="XNAS.BASIC",
+            dataset=trades_dataset_for(day),
             schema="trades",
             symbols=symbols,
             start=start,
@@ -1118,7 +1138,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Download a window of Databento data to Parquet (safe for small tests).")
     p.add_argument("--day", required=True, help="YYYY-MM-DD (session date, interpreted in America/New_York by default)")
     p.add_argument("--symbols", required=True, nargs="+", help="One or more raw symbols (e.g. MNTS)")
-    p.add_argument("--out-dir", default="./databento_out")
+    p.add_argument("--out-dir", default=str(datapaths.DATABENTO_OUT))
     p.add_argument("--tz", default="America/New_York")
     p.add_argument("--start-time", default="09:30:00", help="HH:MM:SS in --tz (e.g. 09:30:00)")
     p.add_argument("--end-time", default="09:33:00", help="HH:MM:SS in --tz (e.g. 09:33:00 for a 3-min test)")

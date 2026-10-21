@@ -24,6 +24,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from download_day_databento import (  # noqa: E402
@@ -33,7 +36,7 @@ from download_day_databento import (  # noqa: E402
     build_ohlcv_1s_from_trades,
 )
 
-DEFAULT_OUT_DIR = Path(__file__).resolve().parent.parent / "databento_out"
+DEFAULT_OUT_DIR = datapaths.DATABENTO_OUT
 _DAY_RE = re.compile(r"^EQUS\.MINI\.(\d{4}-\d{2}-\d{2})\.trades\.parquet$")
 _DERIVED = (("10s", build_10s_bars_from_ohlcv_1s), ("1m", build_1m_bars_from_ohlcv_1s), ("5m", build_5m_bars_from_ohlcv_1s))
 
