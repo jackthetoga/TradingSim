@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { GraduationCap, Play, Flag, FastForward, CheckCircle2, XCircle, Circle, Loader2, Shuffle } from 'lucide-react';
 import { useTopics } from '../engine/store.js';
 import { S } from '../engine/state.js';
-import { D, drillActive, loadDrillSkills, startDrill, finishDrill, declarePlan, submitCheckpoint, skipAhead } from '../engine/drills.js';
+import { D, drillActive, loadDrillSkills, startDrill, finishDrill, declarePlan, submitCheckpoint, skipAhead, setRossBailout } from '../engine/drills.js';
 import { doPlay } from '../engine/replay.js';
 import { nsToEtHms, fmtUsd } from '../engine/time.js';
 import { emit } from '../engine/store.js';
@@ -135,6 +135,10 @@ function Picker() {
             </label>
           ))}
         </div>
+        <label className="choice" style={{ marginTop: 8 }} title="If your entry is not working within the bailout seconds, your exit is graded on getting flat instead of on matching his exit">
+          <input type="checkbox" checked={D.rossBailout} onChange={(e) => setRossBailout(e.target.checked)} />
+          Grade breakout-or-bailout ({D.params.bailout_s || 10}s) on Ross drills
+        </label>
         <button className="btn primary" style={{ marginTop: 10, width: '100%' }} disabled={!!D.busy} onClick={() => startDrill('random')}>
           {D.busy ? <><Loader2 size={13} className="spin" />{D.busy}</> : <><Shuffle size={13} />Random drill (weighted to weak skills)</>}
         </button>

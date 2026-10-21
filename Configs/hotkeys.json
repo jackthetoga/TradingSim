@@ -12,6 +12,26 @@
       }
     },
     "global": {
+      "Alt+Left": {
+        "args": {},
+        "cmd": "replay.back_1m"
+      },
+      "Alt+Right": {
+        "args": {},
+        "cmd": "replay.fwd_1m"
+      },
+      "Alt+Shift+Left": {
+        "args": {},
+        "cmd": "replay.back_5m"
+      },
+      "Alt+Shift+Right": {
+        "args": {},
+        "cmd": "replay.fwd_5m"
+      },
+      "N": {
+        "args": {},
+        "cmd": "replay.next_setup"
+      },
       "Shift+!": {
         "args": {},
         "cmd": "das:c_365e5e4c367d4_19ba37f1bd9"
@@ -83,11 +103,23 @@
       "Shift+^": {
         "args": {},
         "cmd": "das:c_1177434f365c_19ba57cdb81"
+      },
+      "Space": {
+        "args": {},
+        "cmd": "replay.toggle"
+      },
+      "[": {
+        "args": {},
+        "cmd": "replay.slower"
+      },
+      "]": {
+        "args": {},
+        "cmd": "replay.faster"
       }
     },
     "l2": {},
     "tape": {}
   },
   "customCommands": {},
-  "version": 2
+  "version": 3
 }

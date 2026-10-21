@@ -135,6 +135,38 @@ test('a buy can never go short', () => {
   assert.equal(sb._wouldGoShort('AAA', 'BUY', 1000), false);
 });
 
+test('placement ignores working sells, so a full-size exit is accepted while a partial exit rests', () => {
+  // The regression: long 325 with a SELL 142 resting, "sell all" (325) was refused as a short.
+  const sb = withPosition(325, [142]);
+  assert.equal(sb._wouldGoShort('AAA', 'SELL', 325, { countWorking: false }), false);
+  assert.equal(sb._wouldGoShort('AAA', 'SELL', 326, { countWorking: false }), true);
+});
+
+test('over-committed sells can never fill past the shares held', () => {
+  const sb = loadTradingCore(['_permittedFillQty', '_allowShorting']);
+  sb.positions.set('AAA', { shares: 100, avgCost: 10, realized: 0, fees: 0 });
+  assert.equal(sb._permittedFillQty({ symbol: 'AAA', side: 'SELL' }, 10, 325), 100);
+  sb.positions.get('AAA').shares = 0;
+  assert.equal(sb._permittedFillQty({ symbol: 'AAA', side: 'SELL' }, 10, 50), 0);
+});
+
+test('once flat, leftover working sells are cancelled; while still long they stay', () => {
+  const sb = loadTradingCore(['_cancelSellsOnceFlat', '_allowShorting']);
+  sb.positions.set('AAA', { shares: 50, avgCost: 10, realized: 0, fees: 0 });
+  sb.orders.set('S1', { id: 'S1', symbol: 'AAA', side: 'SELL', qty: 142, filledQty: 0, status: 'open', cancelledAtNs: null });
+  sb.orders.set('B1', { id: 'B1', symbol: 'AAA', side: 'BUY', qty: 10, filledQty: 0, status: 'open', cancelledAtNs: null });
+  sb.orders.set('X1', { id: 'X1', symbol: 'BBB', side: 'SELL', qty: 10, filledQty: 0, status: 'open', cancelledAtNs: null });
+  assert.equal(sb._cancelSellsOnceFlat('AAA', 5), 0);
+  assert.equal(sb.orders.get('S1').status, 'open');
+
+  sb.positions.get('AAA').shares = 0;
+  assert.equal(sb._cancelSellsOnceFlat('AAA', 7), 1);
+  assert.equal(sb.orders.get('S1').status, 'cancelled');
+  assert.equal(sb.orders.get('S1').cancelledAtNs, 7, 'stamped so a rewind before the fill restores it');
+  assert.equal(sb.orders.get('B1').status, 'open');
+  assert.equal(sb.orders.get('X1').status, 'open');
+});
+
 test('partially filled sells only count their remaining quantity', () => {
   const sb = withPosition(100);
   sb.orders.set('P', { id: 'P', symbol: 'AAA', side: 'SELL', qty: 100, filledQty: 60, status: 'partial', cancelledAtNs: null });

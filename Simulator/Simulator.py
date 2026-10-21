@@ -368,6 +368,7 @@ INDEX_HTML = r"""
     <button id="skip-end" title="Jump to the last timestamp in the data">Skip to End</button>
     <button id="next-setup" title="Jump to ~90s before the next setup detected by the newest bot run (N)">Next Setup</button>
     <button id="blind-day" title="Load a random practice day with the ticker and date hidden">Blind Day</button>
+    <button id="drills-open" title="Skill drills: blind scenarios built to practise one trading skill, graded">Drills</button>
     <div class="spacer"></div>
     <div class="tbRight">
       <div id="now" class="clock" aria-label="Replay time"></div>
@@ -1734,6 +1735,7 @@ function updatePlayhead(ns){
     }
     // Reveal any breaking-news headlines whose wire time we've now reached.
     try { revealNews(playheadNs); } catch {}
+    try { drillOnPlayhead(playheadNs); } catch {}
   }
 }
 
@@ -4651,7 +4653,7 @@ function initSettingsWindow(){
           if (o.status !== 'open' && o.status !== 'partial') continue;
           if (String(o.side).toUpperCase() !== 'SELL') continue;
           const rem = _orderRemaining(o);
-          if (_wouldGoShort(o.symbol, 'SELL', rem)) { cancelOrder(o.id); cancelled += 1; }
+          if (_wouldGoShort(o.symbol, 'SELL', rem, { countWorking: false })) { cancelOrder(o.id); cancelled += 1; }
         }
         if (cancelled) setStatus(`Shorting disabled; cancelled ${cancelled} open SELL orders that could short`);
         else setStatus('Shorting disabled');
@@ -5783,6 +5785,30 @@ function _permittedFillQty(order, price, qty){
   return q;
 }
 
+/**
+ * With shorting disabled, working sells may jointly exceed the position (a stop plus a target, or a
+ * "sell all" sent while an earlier partial exit still rests). Once the position is flat every one of
+ * them could only open a short, so they are cancelled rather than left resting as dead orders.
+ * Returns the number cancelled.
+ */
+function _cancelSellsOnceFlat(symbol, ts_ns){
+  if (_allowShorting()) return 0;
+  const sym = String(symbol || '').toUpperCase();
+  const sh = Number(positions?.get?.(sym)?.shares ?? 0);
+  if (sh > 0) return 0;
+  let n = 0;
+  for (const o of orders.values()){
+    if (!o || String(o.symbol).toUpperCase() !== sym) continue;
+    if (String(o.side).toUpperCase() !== 'SELL') continue;
+    if (o.status !== 'open' && o.status !== 'partial') continue;
+    o.status = 'cancelled';
+    o.cancelledAtNs = (ts_ns ?? playheadNs ?? null);
+    orders.set(o.id, o);
+    n += 1;
+  }
+  return n;
+}
+
 /** Records a fill. Returns the quantity actually filled (0 if the risk gate blocked it). */
 function _recordFill(order, price, fillQty, ts_ns){
   const px = Number(price);
@@ -5808,6 +5834,10 @@ function _recordFill(order, price, fillQty, ts_ns){
   const rem = _orderRemaining(order);
   order.status = rem === 0 ? 'filled' : 'partial';
   orders.set(order.id, order);
+  if (String(order.side).toUpperCase() === 'SELL') {
+    const n = _cancelSellsOnceFlat(order.symbol, ts_ns);
+    if (n && typeof setStatus === 'function') setStatus(`Position flat; cancelled ${n} leftover SELL order${n === 1 ? '' : 's'}`);
+  }
   _scheduleTradingRender();
   // Journal + chart markers. typeof-guarded: this function also runs inside the test sandbox,
   // which loads it without the practice/marker modules.
@@ -5856,10 +5886,11 @@ function maybeTriggerStopsFromTrade(tr){
       }
     }
 
-    // Enforce no-shorting at trigger time too (positions could have changed since placement).
+    // Enforce no-shorting at trigger time too (positions could have changed since placement). A stop
+    // larger than what is still held is allowed to fire: its fills are capped at the shares held.
     if (!_allowShorting() && side === 'SELL') {
-      const rem = _orderRemaining(o);
-      if (_wouldGoShort(o.symbol, 'SELL', rem, { excludeOrderId: o.id })) {
+      const held = Number(positions?.get?.(String(o.symbol || '').toUpperCase())?.shares ?? 0);
+      if (!(held > 0)) {
         o.status = 'rejected';
         orders.set(o.id, o);
         renderOpenOrders();
@@ -6044,6 +6075,8 @@ function maybeFillFromTrade(tr){
   let vol = sz;
   for (const o of candidates){
     if (vol <= 0) break;
+    // An earlier fill in this loop may have cancelled it (see _cancelSellsOnceFlat).
+    if (o.status !== 'open' && o.status !== 'partial') continue;
     let rem = _orderRemaining(o);
     if (rem <= 0) continue;
     // queueAhead: volume in front of us at that price (very rough FIFO approximation)
@@ -6092,8 +6125,11 @@ function placeOrder({symbol, side, type, qty, limitPx, stopPx, route, tif, displ
     if (!chk.ok) { setErr(`Order: ${chk.reason || 'buying power exceeded'}`); return null; }
   }
 
+  // Only the held position limits a new sell. Working sells may overlap it (e.g. a stop and a target
+  // both sized to the full position): _permittedFillQty caps every fill at the shares held, and
+  // _cancelSellsOnceFlat retires the leftovers when the position closes, so this can never go short.
   if (!_allowShorting() && s === 'SELL') {
-    if (_wouldGoShort(sym, 'SELL', q)) { setErr('Order: shorting disabled'); return null; }
+    if (_wouldGoShort(sym, 'SELL', q, { countWorking: false })) { setErr('Order: shorting disabled'); return null; }
   }
 
   const id = `O${++_orderSeq}`;
@@ -6894,6 +6930,437 @@ async function doNextSetup(){
   if (wasPlaying) await doPlay(true);
 }
 
+// ---------------- Skill drills ----------------
+//
+// A drill is a short blind replay the server built around one moment a skill needs (a breakout
+// that stalls, a stop that gets hit, an algo pop...). This page gets the alias, the blind clock,
+// a briefing, alert times and checkpoint times -- never the labels or how the moment ends. The
+// replay pauses at each checkpoint for an answer; Finish posts fills, declared plans and answers
+// and gets back the grade plus the reveal.
+
+let drill = null;        // {id, view, shown:Set, done:Set, answers:{}, plans:[], pausedCp, ending, finished, report}
+let drillSkills = null;  // /api/drills/skills payload
+let drillHistory = [];
+
+/**
+ * The checkpoint to stop for at playhead `ns`, or null. The stream lands up to a flush past where
+ * it was stopped (~0.4s of wall time, so seconds of replay at 10x), so it stops early by more
+ * than that and the caller then steps forward to exactly the checkpoint.
+ */
+function _drillNextCheckpoint(view, done, ns, speed){
+  const cps = (view && view.checkpoints) || [];
+  const margin = Math.max(1.5e9, 0.6e9 * Math.max(1, Number(speed) || 1));
+  for (const cp of cps){
+    if (done.has(cp.id)) continue;
+    return (Number(ns) >= Number(cp.ts_ns) - margin) ? cp : null;
+  }
+  return null;
+}
+
+/** Alerts whose time has come and that have not been shown yet. */
+function _drillDueAlerts(view, shown, ns){
+  return ((view && view.alerts) || []).filter(a => !shown.has(a.id) && Number(ns) >= Number(a.ts_ns));
+}
+
+/**
+ * Where Skip Ahead lands: shortly before the NEXT pause or alert (never past one, never backwards).
+ * Null = that next moment is already close.
+ */
+function _drillSkipTarget(view, done, shown, ns){
+  const cur = Number(ns);
+  const marks = [];
+  for (const cp of (view.checkpoints || [])) if (!done.has(cp.id)) marks.push(Number(cp.ts_ns) - 20e9);
+  for (const a of (view.alerts || [])) if (!shown.has(a.id)) marks.push(Number(a.ts_ns) - 30e9);
+  if (marks.length){
+    const next = Math.min(...marks);
+    return next > cur + 1e9 ? next : null;
+  }
+  // A finished quiz has nothing left to see; a trade drill's remaining time is the trade itself.
+  const pending = (view.checkpoints || []).some(cp => !done.has(cp.id));
+  const end = Number(view.end_ts_ns) - 5e9;
+  return (view.mode === 'quiz' && !pending && end > cur + 1e9) ? end : null;
+}
+
+/** Declared plans plus every resting sell-stop on the drill's symbol (a stop order is a declared stop). */
+function _drillCollectPlans(declared, orderList, alias){
+  const out = (declared || []).map(p => ({...p}));
+  const sym = String(alias || '').toUpperCase();
+  for (const o of (orderList || [])){
+    if (!o || String(o.symbol).toUpperCase() !== sym) continue;
+    if (String(o.side).toUpperCase() !== 'SELL') continue;
+    if (o.type !== 'STOP' && o.type !== 'STOPLMT') continue;
+    const stop = Number(o.stopPx);
+    const ts = Number(o.ts_intent_ns);
+    if (!Number.isFinite(stop) || stop <= 0 || !Number.isFinite(ts) || ts <= 0) continue;
+    out.push({ts_ns: ts, stop, source: 'order'});
+  }
+  return out.sort((a, b) => a.ts_ns - b.ts_ns);
+}
+
+function _drillCollectFills(allFills, alias){
+  const sym = String(alias || '').toUpperCase();
+  return (allFills || [])
+    .filter(f => String(f.symbol).toUpperCase() === sym)
+    .map(f => ({ts_ns: Number(f.ts_ns), side: f.side, qty: Number(f.qty), price: Number(f.price), fee: Number(f.fee || 0)}));
+}
+
+function _drillToast(text){
+  let el = $('drill-toast');
+  if (!el){
+    el = document.createElement('div');
+    el.id = 'drill-toast';
+    el.style.cssText = 'position:fixed; top:56px; left:50%; transform:translateX(-50%); z-index:100000; max-width:640px;'
+      + ' background:rgba(20,26,36,0.97); border:1px solid var(--warn, #f0b429); color:var(--fg, #e6e6e6);'
+      + ' padding:10px 14px; border-radius:8px; font-weight:700; box-shadow:0 6px 24px rgba(0,0,0,0.5); display:none;';
+    el.addEventListener('click', ()=>{ el.style.display = 'none'; });
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.style.display = 'block';
+  clearTimeout(_drillToast._t);
+  _drillToast._t = setTimeout(()=>{ el.style.display = 'none'; }, 12000);
+}
+
+function drillOnPlayhead(ns){
+  if (!drill || drill.finished || drill.ending) return;
+  const v = drill.view;
+  if (blindAlias !== v.alias) return;
+  if (drill.pausedCp){
+    // Play pressed without answering: the checkpoint counts as skipped.
+    if (!isPaused){ drill.done.add(drill.pausedCp); drill.pausedCp = null; renderDrillWindow(); }
+    return;
+  }
+  const due = _drillDueAlerts(v, drill.shown, ns);
+  for (const a of due){
+    drill.shown.add(a.id);
+    _drillToast(a.text);
+  }
+  if (due.length) renderDrillWindow();
+  const cp = _drillNextCheckpoint(v, drill.done, ns, $('speed')?.value);
+  if (cp){
+    drill.pausedCp = cp.id;
+    setTimeout(async ()=>{
+      doPause();
+      // Forward to the checkpoint's own second (never past it): the question is about that moment.
+      const at = Math.floor(Number(cp.ts_ns) / 1e9) * 1e9;
+      if (Number(playheadNs ?? 0) < at) await jumpToNs(at);
+      setStatus('Drill checkpoint: answer in the Drills window');
+      try { spawnWindowInPage('drills'); } catch {}
+      renderDrillWindow();
+    }, 0);
+    return;
+  }
+  if (Number(ns) >= Number(v.end_ts_ns)){
+    drill.ending = true;
+    setTimeout(async ()=>{ doPause(); await finishDrill(); }, 0);
+  }
+}
+
+async function loadDrillSkills(){
+  try {
+    const [s, h] = await Promise.all([
+      fetch('/api/drills/skills').then(r => r.ok ? r.json() : null),
+      fetch('/api/drills/history?limit=12').then(r => r.ok ? r.json() : null),
+    ]);
+    if (s) drillSkills = s;
+    if (h) drillHistory = h.drills || [];
+  } catch {}
+  const sel = $('drill-skill');
+  if (sel && drillSkills){
+    const cur = sel.value;
+    sel.innerHTML = drillSkills.skills.map(sk => {
+      const stat = sk.attempts ? ` · ${sk.attempts}x, avg ${sk.recent_avg}` : ' · new';
+      return `<option value="${_escHtml(sk.id)}">${_escHtml(sk.name)}${_escHtml(stat)}</option>`;
+    }).join('');
+    if (cur) sel.value = cur;
+    const d = drillSkills.defaults || {};
+    for (const [id, key] of [['drill-size', 'base_size'], ['drill-bailout', 'bailout_s'], ['drill-maxloss', 'max_loss']]){
+      const el = $(id);
+      if (el && !el.value && d[key] != null) el.value = String(d[key]);
+    }
+  }
+  renderDrillWindow();
+}
+
+async function startDrill(skill){
+  if (drill && !drill.finished && !confirm('Abandon the current drill? It will not be graded.')) return;
+  if (blindMode) await exitBlindDay(!drill);
+  drill = null;
+  stopStream();
+  isPaused = true;
+  _syncPlayBtn();
+  setErr('');
+  setStatus('Building drill… (first runs mine new sessions, a few seconds)');
+  renderDrillWindow('Building drill…');
+  const params = {
+    base_size: Number($('drill-size')?.value) || undefined,
+    bailout_s: Number($('drill-bailout')?.value) || undefined,
+    max_loss: Number($('drill-maxloss')?.value) || undefined,
+    ross_bailout: !!$('drill-ross-bailout')?.checked,
+  };
+  const resp = await fetch('/api/drills/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({skill, params}),
+  });
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data?.alias){
+    setErr(`Drill failed to start: ${data?.detail ?? resp.status}`);
+    setStatus('');
+    renderDrillWindow();
+    return;
+  }
+  drill = {
+    id: data.drill_id, view: data, shown: new Set(), done: new Set(), answers: {}, plans: [],
+    pausedCp: null, ending: false, finished: false, report: null,
+  };
+  blindMode = true;
+  blindAlias = data.alias;
+  $('symbol').value = data.alias;
+  $('day').value = data.day;
+  $('ts').value = data.ts;
+  _setBlindUiLocks(true);
+  await doLoad(true);
+  renderDrillWindow();
+  setStatus(`Drill ready${data.random ? ' (random)' : ''}: ${data.name}. Read the briefing, then Play.`);
+}
+
+async function finishDrill(){
+  if (!drill || drill.finished) return;
+  stopStream();
+  isPaused = true;
+  _syncPlayBtn();
+  const alias = drill.view.alias;
+  const body = {
+    drill_id: drill.id,
+    fills: _drillCollectFills(fills, alias),
+    plans: _drillCollectPlans(drill.plans, Array.from(orders.values()), alias),
+    answers: drill.answers,
+  };
+  setStatus('Grading drill…');
+  const resp = await fetch('/api/drills/finish', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data){
+    drill.ending = false;
+    setErr(`Drill grading failed: ${data?.detail ?? resp.status}`);
+    return;
+  }
+  drill.finished = true;
+  drill.report = data;
+  if (blindMode) await exitBlindDay(false); // the report carries the reveal
+  setStatus(data.headline || 'Drill graded');
+  try { spawnWindowInPage('drills'); } catch {}
+  await loadDrillSkills();
+}
+
+function _drillDeclarePlan(){
+  if (!drill || drill.finished) return;
+  const num = id => { const v = Number($(id)?.value); return Number.isFinite(v) && v > 0 ? v : null; };
+  const p = {
+    ts_ns: Number(playheadNs ?? loadedStartNs),
+    stop: num('drill-plan-stop'),
+    target: num('drill-plan-target'),
+    grade: $('drill-plan-grade')?.value || null,
+  };
+  if (p.stop == null && p.target == null){ setErr('Plan: enter a stop and/or a target.'); return; }
+  drill.plans.push(p);
+  setStatus(`Plan declared: stop ${p.stop ?? '—'} · target ${p.target ?? '—'}${p.grade ? ' · ' + p.grade : ''}`);
+  renderDrillWindow();
+}
+
+function _drillSubmitCheckpoint(){
+  if (!drill || !drill.pausedCp) return;
+  const cp = drill.view.checkpoints.find(c => c.id === drill.pausedCp);
+  if (!cp) return;
+  const single = document.querySelector('input[name="drill-cp-single"]:checked');
+  if (cp.choices.single && !single){ setErr('Pick an answer first (or press Play to skip it).'); return; }
+  const multi = Array.from(document.querySelectorAll('input.drillCpMulti:checked')).map(el => el.value);
+  drill.answers[cp.id] = {choice: single ? single.value : null, multi};
+  drill.done.add(cp.id);
+  drill.pausedCp = null;
+  setErr('');
+  renderDrillWindow();
+  doPlay(true);
+}
+
+async function _drillSkipAhead(){
+  if (!drill || drill.finished) return;
+  const cur = playheadNs ?? loadedStartNs;
+  const t = _drillSkipTarget(drill.view, drill.done, drill.shown, cur);
+  if (t == null){ setStatus('Nothing to skip to: the next moment is close.'); return; }
+  await jumpToNs(t);
+}
+
+function _drillBriefHtml(v){
+  const b = v.briefing || {};
+  const rules = (b.rules || []).map(r => `<li>${_escHtml(r)}</li>`).join('');
+  const why = (b.why || []).map(q => `<li>${_escHtml(q)}</li>`).join('');
+  const ctx = b.context
+    ? `<div style="border-left:3px solid var(--warn); padding:6px 8px; margin:6px 0; background:rgba(240,180,41,0.08);">${_escHtml(b.context)}</div>`
+    : '';
+  const mins = Math.round((Number(v.end_ts_ns) - Number(v.start_ts_ns)) / 60e9);
+  return `
+    <div style="font-weight:900; color:var(--fg); font-size:14px;">${_escHtml(b.title || v.name)}</div>
+    <div class="hint">${_escHtml(v.alias)} · ~${mins} min of replay · ${v.checkpoints.length ? v.checkpoints.length + ' pauses' : 'trade it'}</div>
+    ${ctx}
+    <div style="margin:6px 0; color:var(--fg);">${_escHtml(b.task || '')}</div>
+    <ul class="hint" style="margin:4px 0 4px 18px; padding:0;">${rules}</ul>
+    <details class="hint"><summary>Why this drill (journal)</summary><ul style="margin:4px 0 4px 18px; padding:0;">${why}</ul></details>`;
+}
+
+function _drillPlanHtml(){
+  const rows = drill.plans.map(p =>
+    `<div class="hint">${_escHtml(nsToEtHms(p.ts_ns))}: stop ${_escHtml(p.stop ?? '—')} · target ${_escHtml(p.target ?? '—')}${p.grade ? ' · ' + _escHtml(p.grade) : ''}</div>`
+  ).join('');
+  return `
+    <div style="font-weight:800; color:var(--fg); margin-top:6px;">Plan card</div>
+    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;" class="hint">
+      <label>Stop <input id="drill-plan-stop" class="num" style="width:72px;"/></label>
+      <label>Target <input id="drill-plan-target" class="num" style="width:72px;"/></label>
+      <label>Grade <select id="drill-plan-grade"><option value="">—</option><option>A+</option><option>B</option><option>C</option><option>D</option></select></label>
+      <button class="wbtn" id="drill-plan-declare">Declare</button>
+    </div>
+    <div class="hint">A resting sell-stop order on the drill symbol also counts as a declared stop.</div>
+    ${rows}`;
+}
+
+function _drillCheckpointHtml(cp){
+  const idx = drill.view.checkpoints.findIndex(c => c.id === cp.id) + 1;
+  const single = (cp.choices.single || []).map(c =>
+    `<label style="display:inline-flex; gap:4px; margin-right:10px;"><input type="radio" name="drill-cp-single" value="${_escHtml(c.id)}"/>${_escHtml(c.label)}</label>`
+  ).join('');
+  const multi = (cp.choices.multi || []).map(c =>
+    `<label style="display:flex; gap:4px;"><input type="checkbox" class="drillCpMulti" value="${_escHtml(c.id)}"/>${_escHtml(c.label)}</label>`
+  ).join('');
+  return `
+    <div style="border:1px solid var(--warn); border-radius:6px; padding:8px; margin-top:6px;">
+      <div style="font-weight:900; color:var(--warn);">Checkpoint ${idx} / ${drill.view.checkpoints.length}</div>
+      <div style="margin:4px 0; color:var(--fg);">${_escHtml(cp.prompt)}</div>
+      ${single ? `<div style="margin:4px 0;">${single}</div>` : ''}
+      ${multi ? `<div class="hint" style="display:grid; grid-template-columns:1fr 1fr; gap:2px 10px; margin:4px 0;">${multi}</div>` : ''}
+      <button class="wbtn primary" id="drill-cp-submit">Submit &amp; continue</button>
+    </div>`;
+}
+
+function _drillReportHtml(r){
+  const color = r.passed ? 'var(--up, #26a69a)' : 'var(--down, #ef5350)';
+  const mark = ok => ok === true ? '✓' : (ok === false ? '✗' : '•');
+  const items = (r.items || []).map(it =>
+    `<div class="hint" style="color:${it.ok === false ? 'var(--down, #ef5350)' : (it.ok ? 'var(--fg)' : '')};">${mark(it.ok)} ${_escHtml(it.text)}</div>`
+  ).join('');
+  const cps = (r.checkpoints || []).map((c, i) => {
+    const lines = [];
+    if (c.your_choice != null) lines.push(`You: <b>${_escHtml(c.your_choice)}</b> · Rule: <b>${_escHtml(c.correct_choice)}</b>`);
+    if (c.your_flags != null) lines.push(`You saw: ${_escHtml(c.your_flags)}<br/>Present: ${_escHtml(c.correct_flags)}`);
+    const ex = (c.explain || []).map(e => `<li>${_escHtml(e)}</li>`).join('');
+    return `
+      <div style="border-top:1px solid rgba(140,150,165,0.25); padding-top:4px; margin-top:4px;">
+        <div style="font-weight:800;">#${i + 1} · ${c.score}/100${c.answered ? '' : ' (skipped)'}</div>
+        <div class="hint">${_escHtml(c.prompt)}</div>
+        <div class="hint">${lines.join('<br/>')}</div>
+        ${ex ? `<ul class="hint" style="margin:2px 0 2px 18px; padding:0;">${ex}</ul>` : ''}
+        <div class="hint"><i>${_escHtml(c.outcome || '')}</i></div>
+      </div>`;
+  }).join('');
+  const rv = r.reveal || {};
+  return `
+    <div style="font-weight:900; font-size:15px; color:${color};">${_escHtml(r.headline)}</div>
+    <div class="hint" style="color:var(--warn);">${_escHtml(rv.alias)} was <b>${_escHtml(rv.symbol)}</b> on ${_escHtml(rv.day)} (from ${_escHtml(rv.start_et)} ET)${rv.bucket ? ' · scenario: ' + _escHtml(rv.bucket) : ''}</div>
+    <div class="hint">Trades: ${r.trades} · P&amp;L ${_fmtUsd(r.net)} (reported, not graded)</div>
+    <div style="margin-top:6px;">${items}</div>
+    ${cps}
+    <div class="hint" style="margin-top:6px;">The replay is unlocked: rewind to review the drill on the charts.</div>`;
+}
+
+function _drillHistoryHtml(){
+  const skills = (drillSkills && drillSkills.skills) || [];
+  const rows = skills.map(s =>
+    `<tr><td>${_escHtml(s.name)}</td><td>${s.attempts}</td><td>${s.recent_avg ?? '—'}</td><td>${s.last_score ?? '—'}</td></tr>`
+  ).join('');
+  const recent = drillHistory.map(h =>
+    `<div class="hint">${_escHtml(String(h.created_at || '').slice(0, 16).replace('T', ' '))} · ${_escHtml(h.name)} · <b style="color:${h.passed ? 'var(--up, #26a69a)' : 'var(--down, #ef5350)'};">${h.score}</b> · ${_escHtml(h.symbol)} ${_escHtml(h.day)}</div>`
+  ).join('');
+  return `
+    <div style="font-weight:800; color:var(--fg); margin-top:8px;">Skills</div>
+    <table class="posTable"><thead><tr><th>Skill</th><th>Runs</th><th>Avg (last 5)</th><th>Last</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="hint">Random favors skills you have never drilled, then your lowest recent scores. Pass = ${drillSkills?.pass_score ?? 70}.</div>
+    ${recent ? `<div style="font-weight:800; color:var(--fg); margin-top:8px;">Recent drills</div>${recent}` : ''}`;
+}
+
+function renderDrillWindow(busyText){
+  const body = $('drill-body');
+  if (!body) return;
+  const finishBtn = $('drill-finish'), skipBtn = $('drill-skip');
+  const active = !!(drill && !drill.finished);
+  if (finishBtn) finishBtn.disabled = !active;
+  if (skipBtn) skipBtn.disabled = !active || !!drill?.pausedCp;
+  if (busyText){ body.innerHTML = `<div class="hint">${_escHtml(busyText)}</div>`; return; }
+  const parts = [];
+  if (drill && drill.finished && drill.report){
+    parts.push(_drillReportHtml(drill.report));
+    parts.push(_drillHistoryHtml());
+  } else if (drill){
+    parts.push(_drillBriefHtml(drill.view));
+    const shown = drill.view.alerts.filter(a => drill.shown.has(a.id));
+    for (const a of shown){
+      parts.push(`<div class="hint" style="color:var(--warn); margin-top:4px;">${_escHtml(nsToEtHms(a.ts_ns))} · ${_escHtml(a.text)}</div>`);
+    }
+    if (drill.view.mode === 'trade') parts.push(_drillPlanHtml());
+    const cp = drill.pausedCp && drill.view.checkpoints.find(c => c.id === drill.pausedCp);
+    if (cp) parts.push(_drillCheckpointHtml(cp));
+    const left = drill.view.checkpoints.filter(c => !drill.done.has(c.id)).length;
+    parts.push(`<div class="hint" style="margin-top:6px;">Ends at ${_escHtml(nsToEtHms(drill.view.end_ts_ns))}${drill.view.checkpoints.length ? ' · ' + left + ' pause(s) left' : ''}. Finish early any time.</div>`);
+  } else {
+    parts.push('<div class="hint">Pick a skill and Start, or let Random choose. Each drill is a blind replay segment picked for that skill; the replay only moves forward until you finish.</div>');
+    parts.push(_drillHistoryHtml());
+  }
+  body.innerHTML = parts.join('');
+  $('drill-plan-declare')?.addEventListener('click', (e)=>{ e.preventDefault(); _drillDeclarePlan(); });
+  $('drill-cp-submit')?.addEventListener('click', (e)=>{ e.preventDefault(); _drillSubmitCheckpoint(); });
+}
+
+function makeDrillsHtml(){
+  return `
+    <div style="display:flex; flex-direction:column; gap:6px; height:100%; min-height:0;">
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <select id="drill-skill" style="max-width:240px;"></select>
+        <button class="wbtn primary" id="drill-start">Start</button>
+        <button class="wbtn" id="drill-random" title="Weighted toward skills you have not drilled or score lowest on">Random</button>
+        <button class="wbtn" id="drill-finish" disabled>Finish &amp; grade</button>
+        <button class="wbtn" id="drill-skip" disabled title="Jump forward to shortly before the next alert or pause">Skip ahead</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;" class="hint">
+        <label>Size <input id="drill-size" class="num" style="width:60px;"/></label>
+        <label>Bailout s <input id="drill-bailout" class="num" style="width:40px;"/></label>
+        <label>Max loss $ <input id="drill-maxloss" class="num" style="width:56px;"/></label>
+        <label title="Ross drills: if your entry is not working within the bailout seconds, grade your exit on getting flat instead of on matching his exit"><input type="checkbox" id="drill-ross-bailout"/> Bailout timer on Ross drills</label>
+      </div>
+      <div id="drill-body" style="flex:1 1 auto; min-height:0; overflow:auto;"></div>
+    </div>`;
+}
+
+function initDrillsWindow(){
+  const rb = $('drill-ross-bailout');
+  if (rb){
+    try { rb.checked = localStorage.getItem('drillRossBailout') === '1'; } catch {}
+    rb.addEventListener('change', ()=>{ try { localStorage.setItem('drillRossBailout', rb.checked ? '1' : '0'); } catch {} });
+  }
+  $('drill-start')?.addEventListener('click', (e)=>{ e.preventDefault(); startDrill($('drill-skill')?.value || 'random'); });
+  $('drill-random')?.addEventListener('click', (e)=>{ e.preventDefault(); startDrill('random'); });
+  $('drill-finish')?.addEventListener('click', (e)=>{
+    e.preventDefault();
+    if (!drill || drill.finished) return;
+    const alias = drill.view.alias;
+    const held = Number(positions.get(alias)?.shares || 0);
+    const working = Array.from(orders.values()).filter(o => o.symbol === alias && o.status === 'open').length;
+    if ((held || working) && !confirm(`You still hold ${held} shares and have ${working} working order(s). Grade now anyway?`)) return;
+    finishDrill();
+  });
+  $('drill-skip')?.addEventListener('click', (e)=>{ e.preventDefault(); _drillSkipAhead(); });
+  loadDrillSkills();
+}
+
 // ---------------- Replay wiring ----------------
 // Monotonic token: a slow earlier response must never overwrite state written by a newer load.
 let _snapshotLoadToken = 0;
@@ -7210,14 +7677,17 @@ async function loadChartSnapshot(chart){
         chart.candles.splice(idx, 1);
       }
     }
-    const initPx = Number(lastTrade?.price ?? chart.candles[chart.candles.length-1]?.c ?? openPx);
-    const o = Number.isFinite(openPx) ? openPx : (Number.isFinite(initPx) ? initPx : 0);
-    const p = Number.isFinite(initPx) ? initPx : o;
-    chart.candles.push({t: liveBucket, o, h: p, l: p, c: p, v: 0});
-    // Seed the live candle using the last snapshot trades (best-effort).
-    // This updates close/high/low/vol up to the most recent seen trades.
-    // Note: trades list is limited; remaining intra-bar will update during playback.
-    // (We only use this on load; during playback updateChartFromTrade is authoritative.)
+    // The server aggregates the tape from bucket open up to (not including) the playhead; the stream
+    // resumes at the playhead, so updateChartFromTrade continues this bar without gaps or overlap.
+    const lv = data.live;
+    if (lv && Number(lv.t) === liveBucket && Number.isFinite(Number(lv.c))) {
+      chart.candles.push({t: liveBucket, o: Number(lv.o), h: Number(lv.h), l: Number(lv.l), c: Number(lv.c), v: Number(lv.v) || 0});
+    } else {
+      const initPx = Number(lastTrade?.price ?? chart.candles[chart.candles.length-1]?.c ?? openPx);
+      const o = Number.isFinite(openPx) ? openPx : (Number.isFinite(initPx) ? initPx : 0);
+      const p = Number.isFinite(initPx) ? initPx : o;
+      chart.candles.push({t: liveBucket, o, h: p, l: p, c: p, v: 0});
+    }
   }
   chart._tvNeedsSetData = true;
   drawChart(chart);
@@ -7471,9 +7941,15 @@ $('skip-end').addEventListener('click', ()=>doSkipToEnd(true));
 $('next-setup').addEventListener('click', ()=>doNextSetup());
 
 $('blind-day').addEventListener('click', ()=>{
+  if (blindMode && drill && !drill.finished && blindAlias === drill.view.alias) {
+    if (confirm('Exiting blind ends the drill. Grade it now?')) finishDrill();
+    return;
+  }
   if (blindMode) exitBlindDay(true);
   else startBlindDay();
 });
+
+$('drills-open').addEventListener('click', ()=>{ try { spawnWindowInPage('drills'); } catch {} });
 
 // Changing speed mid-session had no effect: speed was only read when a stream started, so the
 // replay kept running at the old rate while the selector showed the new one.
@@ -7634,6 +8110,19 @@ makeWindow({
 initPracticeWindow();
 
 makeWindow({
+  id: 'drills',
+  title: 'Skill Drills',
+  x: 960, y: 72, w: 480, h: 680,
+  bodyHtml: makeDrillsHtml()
+});
+// New window: stay closed until opened, unless a saved layout already places it.
+try {
+  const lay = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) || 'null');
+  if (!lay?.windows?.drills) $('drills').style.display = 'none';
+} catch {}
+initDrillsWindow();
+
+makeWindow({
   id: 'orders',
   title: 'Open Orders',
   x: 12, y: 634, w: 640, h: 240,
@@ -7746,6 +8235,7 @@ winPanel.innerHTML = `
     <button class="wbtn" data-win="history">History</button>
     <button class="wbtn" data-win="bot">Bot</button>
     <button class="wbtn" data-win="practice">Practice</button>
+    <button class="wbtn" data-win="drills">Drills</button>
     <button class="wbtn" data-win="orders">Open Orders</button>
     <button class="wbtn" data-win="news">News</button>
     <button class="wbtn" data-win="settings">Settings</button>
@@ -8140,6 +8630,42 @@ def _gapfill_ohlcv(
     return out_ts, out_o, out_h, out_l, out_c, out_v
 
 
+def _bars_from_tape(
+    trd_ts: List[int],
+    trd_px: List[Any],
+    trd_sz: List[int],
+    tf_ns: int,
+) -> Optional[Tuple[List[int], List[float], List[float], List[float], List[float], List[int]]]:
+    """
+    Aggregate the trade tape into OHLCV bars bucketed at floor(ts / tf_ns) * tf_ns.
+
+    During playback the client builds the in-progress bar from these same prints, so historical
+    bars must come from the tape too. The vendor EQUS.MINI OHLCV files only count a subset of
+    venues (typically 3-5% of the consolidated tape), so a seek swapped tape-sized bars for
+    near-empty ones. Returns None when the tape has no usable prints. Expects ascending trd_ts.
+    """
+    if not trd_ts or tf_ns <= 0:
+        return None
+    ts = np.asarray(trd_ts, dtype=np.int64)
+    px = np.asarray(trd_px, dtype=np.float64)
+    sz = np.asarray(trd_sz, dtype=np.int64)
+    ok = np.isfinite(px) & (px > 0) & (sz > 0)
+    if not ok.any():
+        return None
+    ts, px, sz = ts[ok], px[ok], sz[ok]
+    bucket = (ts // tf_ns) * tf_ns
+    starts = np.concatenate(([0], np.flatnonzero(np.diff(bucket)) + 1))
+    ends = np.concatenate((starts[1:], [len(ts)]))
+    return (
+        bucket[starts].tolist(),
+        px[starts].tolist(),
+        np.maximum.reduceat(px, starts).tolist(),
+        np.minimum.reduceat(px, starts).tolist(),
+        px[ends - 1].tolist(),
+        np.add.reduceat(sz, starts).tolist(),
+    )
+
+
 def _read_parquet_cols(
     path: Path,
     columns: List[str],
@@ -8422,6 +8948,12 @@ def _load_day(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> L
 def _load_day_uncached(symbol: str, day: str, data_dir: Path, tz_name: str, tf: str) -> LoadedDay:
     bt = _load_booktape(symbol, day, data_dir)
     ohl = _load_ohlcv(symbol, day, data_dir, tf)
+    tf_ns = _TF_NS.get(tf, int(1e9))
+    tape = _bars_from_tape(bt["trd_ts"], bt["trd_px"], bt["trd_sz"], tf_ns)
+    if tape is not None:
+        if GAPFILL_OHLCV:
+            tape = _gapfill_ohlcv(*tape, tf_ns)
+        ohl = dict(zip(("ohl_ts", "ohl_o", "ohl_h", "ohl_l", "ohl_c", "ohl_v"), tape))
 
     loaded = LoadedDay(
         symbol=symbol,
@@ -8540,6 +9072,25 @@ def _candles_window(day: LoadedDay, start_ns: int, end_ns: int) -> List[Dict[str
             }
         )
     return out
+
+
+def _live_partial_candle(day: LoadedDay, end_ns: int) -> Optional[Dict[str, Any]]:
+    """
+    The in-progress bar containing end_ns, built only from prints strictly before end_ns.
+
+    The replay stream resumes with trades at ts >= end_ns, so this is exactly the part of the bucket
+    the client would otherwise never see after a seek (no lookahead, no double counting).
+    """
+    tf_ns = _TF_NS.get(day.tf, int(1e9))
+    end_ns = int(end_ns)
+    bucket = (end_ns // tf_ns) * tf_ns
+    i0 = _bisect_left(day.trd_ts, bucket)
+    j = _bisect_left(day.trd_ts, end_ns)
+    bars = _bars_from_tape(day.trd_ts[i0:j], day.trd_px[i0:j], day.trd_sz[i0:j], tf_ns)
+    if not bars:
+        return None
+    ts, o, h, l, c, v = bars
+    return {"t": int(ts[0]), "o": o[0], "h": h[0], "l": l[0], "c": c[0], "v": int(v[0])}
 
 
 def _resolve_effective_ts(day: LoadedDay, ts_ns: int) -> Tuple[int, Optional[str]]:
@@ -9513,6 +10064,414 @@ async def blind_reveal(request: Request):
     return JSONResponse({"alias": alias, "symbol": sess["symbol"], "day": sess["day"]})
 
 
+# ---------------------------------------------------------------- skill drills
+#
+# A drill (Simulator/Drills.py) is a short blind replay chosen for one moment a skill needs -- a
+# breakout that stalls, a stop that gets hit, an algo pop -- plus the rule that applies there. The
+# client gets the alias, the blind clock, a briefing and the times to pause at; labels and outcomes
+# stay in the drill record on disk until the drill is finished and graded.
+#
+# Mining a session takes ~0.1-0.4s, so moments are mined lazily and banked per session under
+# practicesessions/_drills/bank. Each drill (and its graded result) is one JSON file beside it.
+
+_DRILL_ID_RE = re.compile(r"dr-\d{8}-\d{6}-[a-z0-9]{4}")
+_DRILL_LOCK = threading.Lock()
+_DRILL_TAPE_CACHE: "OrderedDict[Any, Any]" = OrderedDict()
+_DRILL_TAPE_CACHE_MAX = 4
+_DRILL_SEARCH_BUDGET_S = 20.0      # per pass over the corpus while building one drill
+_DRILL_SEARCH_MAX_SESSIONS = 60
+_DRILL_FRESH_PER_BUILD = 3         # uncached sessions mixed into each search so the bank grows
+_DRILL_BOOK_LOADS_PER_BUILD = 3    # MBP-10 loads are the slowest thing a build can do
+_DRILL_MAX_FILLS = 500
+_DRILL_MAX_PLANS = 100
+
+
+def _drills_dir() -> Path:
+    return _practice_root() / "_drills"
+
+
+def _drill_bank_dir() -> Path:
+    return _drills_dir() / "bank"
+
+
+def _drill_tape_uncached(symbol: str, day: str, data_dir: Path):
+    import Drills  # Simulator/Drills.py (local module)
+
+    path = data_dir / f"EQUS.MINI.{day}.trades.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"Missing parquet: {path}")
+    try:
+        tab = pq.read_table(path, columns=["ts_event", "price", "size"], filters=[("symbol", "=", symbol)])
+    except TypeError:
+        tab = pq.read_table(path, columns=["ts_event", "symbol", "price", "size"])
+        tab = tab.filter(pc.equal(tab["symbol"], pa.scalar(symbol)))
+    ts_col = tab["ts_event"]
+    if pa.types.is_timestamp(ts_col.type):
+        ts_col = ts_col.cast(pa.timestamp("ns")).cast(pa.int64())
+    ts = ts_col.to_numpy().astype(np.int64)
+    px_col = tab["price"]
+    px = px_col.to_numpy().astype(np.float64)
+    if pa.types.is_integer(px_col.type):
+        px = px / FIXED_PRICE_SCALE
+    sz = tab["size"].to_numpy().astype(np.float64)
+    return Drills.make_tape(ts, px, sz)
+
+
+def _drill_tape(symbol: str, day: str, data_dir: Path):
+    key = (symbol, day, str(data_dir))
+    return _load_once(
+        _DRILL_TAPE_CACHE, key, _DRILL_TAPE_CACHE_MAX, lambda: _drill_tape_uncached(symbol, day, data_dir)
+    )
+
+
+def _drill_mined(symbol: str, day: str, data_dir: Path) -> Dict[str, Any]:
+    """Every drillable moment in one session, from the bank or freshly mined (then banked)."""
+    import Drills
+
+    path = _drill_bank_dir() / f"{day}.{symbol}.json"
+    if path.is_file():
+        try:
+            mined = json.loads(path.read_text(encoding="utf-8"))
+            if mined.get("version") == Drills.MINER_VERSION:
+                return mined
+        except Exception:
+            pass
+    tape = _drill_tape(symbol, day, data_dir)
+    mined = Drills.mine_tape(tape.ts, tape.px, tape.sz)
+    _write_json_atomic(path, mined)
+    return mined
+
+
+def _drill_session_source(data_path: Path, tz_name: str, rng: random.Random):
+    """
+    Zero-argument factory of (symbol, day, mined) iterators, in random order. A few unmined
+    sessions lead every search so the bank keeps growing: a search stops at its first match, so
+    sessions placed after the banked ones would almost never be reached. Banked sessions follow
+    because they cost nothing. `python Simulator/Drills.py` mines the whole corpus up front.
+    """
+    from DataCatalog import scan_catalog
+
+    items = scan_catalog(data_path, tz_name=tz_name)
+    bank = _drill_bank_dir()
+    cached = [it for it in items if (bank / f"{it.day}.{it.symbol}.json").is_file()]
+    have = {(it.symbol, it.day) for it in cached}
+    fresh = [it for it in items if (it.symbol, it.day) not in have]
+    rng.shuffle(cached)
+    rng.shuffle(fresh)
+    order = fresh[:_DRILL_FRESH_PER_BUILD] + cached + fresh[_DRILL_FRESH_PER_BUILD:]
+
+    def sessions():
+        t0 = time.monotonic()
+        n = 0
+        for it in order:
+            if n >= _DRILL_SEARCH_MAX_SESSIONS or time.monotonic() - t0 > _DRILL_SEARCH_BUDGET_S:
+                return
+            try:
+                mined = _drill_mined(it.symbol, it.day, data_path)
+            except Exception as e:
+                print(f"[warn] drill miner skipped {it.day} {it.symbol}: {e}")
+                continue
+            n += 1
+            yield it.symbol, it.day, mined
+
+    return sessions
+
+
+def _drill_book_fn(data_path: Path):
+    """
+    Level 2 facts at chosen instants (spread, a big seller near the inside ask). Returns None per
+    instant when the day has no MBP-10 file or the per-build load budget is spent.
+    """
+    loaded: set = set()
+
+    def fn(symbol: str, day: str, ts_list: List[int]) -> List[Optional[Dict[str, Any]]]:
+        if not (data_path / f"XNAS.ITCH.{day}.mbp-10.parquet").exists():
+            return [None] * len(ts_list)
+        if (symbol, day) not in loaded and len(loaded) >= _DRILL_BOOK_LOADS_PER_BUILD:
+            return [None] * len(ts_list)
+        loaded.add((symbol, day))
+        try:
+            bt = _load_booktape(symbol, day, data_path)
+        except Exception:
+            return [None] * len(ts_list)
+        mts = np.asarray(bt["mbp_ts"], dtype=np.int64)
+        out: List[Optional[Dict[str, Any]]] = []
+        for t in ts_list:
+            i = int(np.searchsorted(mts, int(t), side="right")) - 1
+            if i < 0:
+                out.append(None)
+                continue
+            bid = _price_to_float(bt["bid_px"][i][0])
+            asks = []
+            for j in range(10):
+                p = _price_to_float(bt["ask_px"][i][j])
+                s = _size_to_int(bt["ask_sz"][i][j])
+                if p and s > 0:
+                    asks.append((p, s))
+            if not bid or not asks or asks[0][0] <= bid:
+                out.append(None)
+                continue
+            ask = asks[0][0]
+            med = float(np.median([s for _, s in asks]))
+            wall = next(((p, s) for p, s in asks if p <= ask * 1.02 and s >= max(2000, 5 * med)), None)
+            out.append({
+                "bid": round(bid, 4), "ask": round(ask, 4), "spread": round(ask - bid, 4),
+                "ask_wall": wall is not None,
+                "ask_wall_px": round(wall[0], 4) if wall else None,
+                "ask_wall_sz": int(wall[1]) if wall else None,
+            })
+        return out
+
+    return fn
+
+
+def _drill_records() -> List[Dict[str, Any]]:
+    d = _drills_dir()
+    if not d.is_dir():
+        return []
+    out = []
+    for p in sorted(d.glob("dr-*.json")):
+        try:
+            out.append(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    return out
+
+
+def _drill_scores(records: List[Dict[str, Any]]) -> Dict[str, List[float]]:
+    """Finished drills' scores per skill, oldest first."""
+    out: Dict[str, List[float]] = {}
+    for r in sorted(records, key=lambda x: str(x.get("created_at") or "")):
+        res = r.get("result")
+        if isinstance(res, dict) and res.get("score") is not None:
+            out.setdefault(str(r.get("skill")), []).append(float(res["score"]))
+    return out
+
+
+def _drill_path(drill_id: str) -> Path:
+    did = str(drill_id or "").strip()
+    if not _DRILL_ID_RE.fullmatch(did):
+        raise HTTPException(status_code=400, detail="bad drill id")
+    return _drills_dir() / f"{did}.json"
+
+
+def _drill_build(skill: str, data_path: Path, tz_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    import Drills
+
+    rng = random.Random()
+    records = _drill_records()
+    scores = _drill_scores(records)
+    used = {k for r in records for k in ((r.get("scenario") or {}).get("moment_keys") or [])}
+    if skill == "random":
+        first = Drills.pick_skill(rng, scores)
+        rest = [s for s in Drills.random_skill_ids() if s != first]
+        rng.shuffle(rest)
+        order = [first] + rest[:3]
+    else:
+        order = [skill]
+    sessions = _drill_session_source(data_path, tz_name, rng)
+    book_fn = _drill_book_fn(data_path)
+    sc = None
+    for sk in order:
+        sc = Drills.build_drill(sk, sessions, rng, params, used, book_fn)
+        if sc is not None:
+            break
+    if sc is None:
+        if len(order) == 1 and Drills.is_ross_skill(order[0]):
+            raise HTTPException(
+                status_code=404,
+                detail="no replayable Ross trades for this drill: download his sessions, then run "
+                       "tools/build_ross_replays.py to rebuild Data/ross_replays/ross_replays.json",
+            )
+        raise HTTPException(
+            status_code=404,
+            detail="no session searched had a moment for this drill; try again (each search mines new sessions)",
+        )
+    sess = _make_blind_session(sc["symbol"], sc["day"], sc["start_ns"], tz_name=tz_name, jitter_s=0)
+    shift = int(sess["shift_ns"])
+    now = datetime.now(timezone.utc)
+    drill_id = f"dr-{now.strftime('%Y%m%d-%H%M%S')}-{''.join(random.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(4))}"
+    rec = {
+        "drill_id": drill_id,
+        "skill": sc["skill"],
+        "random": skill == "random",
+        "created_at": now.isoformat(),
+        "alias": sess["alias"],
+        "tz_name": tz_name,
+        "data_dir": str(data_path),
+        "scenario": sc,
+        "result": None,
+    }
+    with _DRILL_LOCK:
+        _write_json_atomic(_drill_path(drill_id), rec)
+    view = Drills.public_view(sc, shift)
+    return {
+        "drill_id": drill_id,
+        "alias": sess["alias"],
+        "day": sess["fake_day"],
+        "ts": _format_ns_et(view["start_ts_ns"], tz_name),
+        "random": skill == "random",
+        **view,
+    }
+
+
+@APP.get("/api/drills/skills")
+def drills_skills():
+    """The skill catalog (with the journal lines behind each) plus per-skill drill history."""
+    import Drills
+
+    scores = _drill_scores(_drill_records())
+    rows = []
+    for s in Drills.SKILLS:
+        sc = scores.get(s["id"]) or []
+        recent = sc[-5:]
+        extra: Dict[str, Any] = {}
+        if Drills.is_ross_skill(s["id"]):
+            n = len(Drills.ross_pool(s["id"]))
+            extra = {"available": n, "summary": f"{s['summary']} ({n} replayable entr{'y' if n == 1 else 'ies'})"}
+        rows.append({
+            **s,
+            **extra,
+            "attempts": len(sc),
+            "last_score": sc[-1] if sc else None,
+            "recent_avg": round(sum(recent) / len(recent), 1) if recent else None,
+        })
+    return JSONResponse({"skills": rows, "defaults": Drills.DEFAULT_PARAMS, "pass_score": Drills.PASS_SCORE})
+
+
+@APP.post("/api/drills/start")
+async def drills_start(request: Request):
+    """
+    Build a drill for one skill (or "random": weighted toward skills never drilled or scoring low)
+    and open it as a blind session. Nothing in the response identifies the stock, the day, or how
+    the chosen moment turns out.
+    """
+    import Drills
+
+    _require_same_origin(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    skill = str(body.get("skill") or "random").strip().lower()
+    if skill != "random" and skill not in Drills.SKILL_BY_ID:
+        raise HTTPException(status_code=400, detail=f"unknown skill: {skill}")
+    tz_name = str(body.get("tz_name") or LOCAL_TZ_NAME_DEFAULT)
+    try:
+        data_path = _resolve_data_dir(str(body.get("data_dir") or DATA_DIR_DEFAULT))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    params = Drills.clean_params(body.get("params") if isinstance(body.get("params"), dict) else {})
+    out = await run_in_threadpool(_drill_build, skill, data_path, tz_name, params)
+    return JSONResponse(out)
+
+
+def _drill_to_real(rows: Any, shift: int, limit: int) -> List[Dict[str, Any]]:
+    out = []
+    for r in (rows if isinstance(rows, list) else [])[:limit]:
+        if not isinstance(r, dict):
+            continue
+        try:
+            ts = int(r.get("ts_ns") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ts <= 0:
+            continue
+        out.append({**r, "ts_ns": ts + shift})
+    return out
+
+
+def _drill_finish(drill_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    import Drills
+
+    path = _drill_path(drill_id)
+    with _DRILL_LOCK:
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail=f"no such drill: {drill_id}")
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(rec.get("result"), dict):
+        return rec["result"]
+    sc = rec["scenario"]
+    sess = _blind_lookup(str(rec.get("alias") or ""))
+    if sess is None:
+        raise HTTPException(status_code=404, detail="the drill's blind session is gone")
+    shift = int(sess["shift_ns"])
+    tz_name = str(rec.get("tz_name") or LOCAL_TZ_NAME_DEFAULT)
+    fills = _drill_to_real(body.get("fills"), shift, _DRILL_MAX_FILLS)
+    plans = _drill_to_real(body.get("plans"), shift, _DRILL_MAX_PLANS)
+    answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+    tape = None
+    if sc["mode"] == "trade":
+        try:
+            tape = _drill_tape(sc["symbol"], sc["day"], Path(rec["data_dir"]))
+        except Exception as e:
+            print(f"[warn] drill {drill_id}: tape unavailable for grading: {e}")
+    report = Drills.grade(
+        sc, fills, plans, answers, tape, shift_ns=shift,
+        fmt_ts=lambda blind_ns: _format_ns_et(int(blind_ns), tz_name)[11:],
+    )
+    if not sess.get("revealed"):
+        sess = {**sess, "revealed": True, "revealed_at": datetime.now(timezone.utc).isoformat()}
+        _save_blind_session(sess)
+    hidden = sc.get("hidden") or {}
+    report["reveal"] = {
+        "alias": rec["alias"],
+        "symbol": sc["symbol"],
+        "day": sc["day"],
+        "start_et": _format_ns_et(int(sc["start_ns"]), tz_name),
+        "bucket": hidden.get("bucket"),
+        "context": hidden.get("context"),
+    }
+    report["drill_id"] = drill_id
+    rec["result"] = report
+    rec["finished_at"] = datetime.now(timezone.utc).isoformat()
+    rec["submitted"] = {"fills": len(fills), "plans": plans, "answers": answers}
+    with _DRILL_LOCK:
+        _write_json_atomic(path, rec)
+    return report
+
+
+@APP.post("/api/drills/finish")
+async def drills_finish(request: Request):
+    """
+    Grade a drill from the user's fills, declared plans and checkpoint answers (all on the blind
+    clock), then reveal the session. Finishing twice returns the first grade.
+    """
+    _require_same_origin(request)
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    out = await run_in_threadpool(_drill_finish, str(body.get("drill_id") or ""), body)
+    return JSONResponse(out)
+
+
+@APP.get("/api/drills/history")
+def drills_history(limit: int = Query(50, ge=1, le=500)):
+    """Finished drills, newest first. Unfinished drills stay hidden: their sessions are still blind."""
+    rows = []
+    for r in _drill_records():
+        res = r.get("result")
+        if not isinstance(res, dict):
+            continue
+        rows.append({
+            "drill_id": r.get("drill_id"),
+            "skill": r.get("skill"),
+            "name": res.get("name"),
+            "created_at": r.get("created_at"),
+            "score": res.get("score"),
+            "passed": res.get("passed"),
+            "symbol": (res.get("reveal") or {}).get("symbol"),
+            "day": (res.get("reveal") or {}).get("day"),
+        })
+    rows.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return JSONResponse({"drills": rows[:limit]})
+
+
 # ---------------------------------------------------------------- next setup (from bot runs)
 
 
@@ -10260,6 +11219,7 @@ def candles_window(
                 "end_effective": end_ns,
                 "warning": warn,
                 "candles": candles,
+                "live": _live_partial_candle(loaded, end_ns),
             },
             shift_ns,
         )

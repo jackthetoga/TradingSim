@@ -36,8 +36,17 @@ Data/.databento_key
 Data/.polygon_key
 Data/.benzinga_key
 
+# Warrior Trading course content (Ross Cameron archive labels and the drill replays built from them)
+Data/ross_lta/
+Data/ross_replays/
+# OCR frames, reads and compiled tools from tools/ross_ocr (read off his videos)
+Data/ross_ocr_cache/
+
 # Databento outputs (generated data files)
 databento_out/
 databento_out2/
 databento_out copy/
 databento_test/
+
+# Ross Cameron YouTube trade extraction (local research data)
+Data/ross_youtube/

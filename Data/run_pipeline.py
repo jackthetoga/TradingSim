@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,6 +130,21 @@ def fetch_float_for(symbols: Sequence[str], out_csv: Path, *, refresh: bool, sle
     return sm.load_float_csv(out_csv)
 
 
+def export_clean_tape(out_dir: Path, day: str, rctrader_dir: Path) -> None:
+    """Refresh `<out_dir>/clean` for `day` using RCTrader's TRF phantom filter."""
+    script = rctrader_dir / "tools" / "export_clean_tape.py"
+    if not script.exists():
+        print(f"[clean] WARNING: {script} not found; {day} was NOT cleaned of TRF phantom prints.")
+        return
+    if not (out_dir / f"XNAS.ITCH.{day}.mbp-10.parquet").exists():
+        print(f"[clean] WARNING: no mbp-10 book for {day}; the TRF filter needs it, so {day} was NOT cleaned.")
+        return
+    # The exporter skips days already in clean/, so drop this day's stale copy to force a rebuild.
+    (out_dir / "clean" / f"EQUS.MINI.{day}.trades.parquet").unlink(missing_ok=True)
+    print(f"[clean] exporting TRF-cleaned tape -> {out_dir / 'clean'}")
+    subprocess.run([sys.executable, str(script), "--src", str(out_dir.resolve())], cwd=rctrader_dir, check=True)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(
         description="Scan -> fetch float -> filter -> (optional) download, in one command.",
@@ -175,6 +191,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--skip-mbp10", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--pairs-csv", default="", help="Optional (day,symbol) inventory CSV to append to.")
+    p.add_argument("--skip-clean", action="store_true", help="Don't refresh <out-dir>/clean after downloading.")
+    p.add_argument("--rctrader-dir", default=os.environ.get("RCTRADER_DIR", str(Path.home() / "Documents/RCTrader")),
+                   help="RCTrader checkout providing tools/export_clean_tape.py (TRF phantom-print filter).")
 
     args = p.parse_args(argv)
 
@@ -266,6 +285,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.pairs_csv:
             sm.append_pairs_csv(Path(args.pairs_csv), args.day, symbols)
             print(f"[download] updated inventory: {args.pairs_csv}")
+        if not args.skip_clean:
+            export_clean_tape(Path(args.out_dir), args.day, Path(args.rctrader_dir))
     else:
         print("\n(Re-run with --download to fetch intraday data for these candidates.)")
 

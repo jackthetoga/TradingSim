@@ -340,7 +340,7 @@ def fetch_to_parquet_incremental(
     """
     desired = list(dict.fromkeys(symbols))  # stable unique
     if overwrite or not out_path.exists():
-        return fetch_to_parquet(
+        fetch_to_parquet(
             client,
             dataset=dataset,
             schema=schema,
@@ -349,6 +349,9 @@ def fetch_to_parquet_incremental(
             end=end,
             out_path=out_path,
         )
+        # Databento delivers in receive order; on consolidated feeds ts_event can step back a few ms.
+        _sort_parquet_by_time(out_path)
+        return out_path
 
     existing = _existing_symbols_in_parquet(out_path)
     missing = [s for s in desired if s not in existing]
@@ -1004,6 +1007,20 @@ def build_5m_bars_from_ohlcv_1s(
     return build_bars_from_ohlcv_1s(ohlcv_1s_parquet, out_path, freq="5min", tz=tz, symbols=symbols)
 
 
+# Databento history starts here for every dataset this downloader uses.
+DATABENTO_HISTORY_START = "2018-05-01"
+# XNAS.BASIC (Nasdaq Basic: Nasdaq plus the FINRA/Nasdaq TRF, close to a consolidated tape) starts
+# here. Earlier days fall back to XNAS.ITCH trades: Nasdaq's own prints only, so volume is a
+# fraction of the consolidated tape and off-exchange prints are missing.
+XNAS_BASIC_START = "2024-07-01"
+
+
+def trades_dataset_for(day: str) -> str:
+    if day < DATABENTO_HISTORY_START:
+        raise ValueError(f"{day}: Databento has no equities history before {DATABENTO_HISTORY_START}")
+    return "XNAS.BASIC" if day >= XNAS_BASIC_START else "XNAS.ITCH"
+
+
 def download_day(
     *,
     day: str,                  # "YYYY-MM-DD" (treated as US/Eastern session date)
@@ -1034,10 +1051,9 @@ def download_day(
     bars1m_path = out / f"EQUS.MINI.{day}.ohlcv-1m.parquet"
     bars5m_path = out / f"EQUS.MINI.{day}.ohlcv-5m.parquet"
     if download_trades:
-        # Per user requirement: trades from XNAS.BASIC only (no fallback).
         fetch_to_parquet_incremental(
             client,
-            dataset="XNAS.BASIC",
+            dataset=trades_dataset_for(day),
             schema="trades",
             symbols=symbols,
             start=start,

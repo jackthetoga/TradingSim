@@ -15,7 +15,14 @@ export const D = {
   history: [],
   busy: '',
   params: { base_size: '', bailout_s: '', max_loss: '' },
+  rossBailout: (() => { try { return localStorage.getItem('drillRossBailout') === '1'; } catch { return false; } })(),
 };
+
+export function setRossBailout(on) {
+  D.rossBailout = !!on;
+  try { localStorage.setItem('drillRossBailout', on ? '1' : '0'); } catch { /* storage unavailable */ }
+  emit('drills');
+}
 
 /**
  * The checkpoint to stop for at `ns`. The stream lands up to a flush past where it was stopped,
@@ -90,6 +97,7 @@ export async function startDrill(skill) {
   emit('drills', 'replay');
   const params = {};
   for (const k of ['base_size', 'bailout_s', 'max_loss']) { const v = Number(D.params[k]); if (v) params[k] = v; }
+  params.ross_bailout = D.rossBailout;
   const { ok, status, data } = await postJson('/api/drills/start', { skill, params });
   D.busy = '';
   if (!ok || !data?.alias) { setErr(`Drill failed to start: ${data?.detail ?? status}`); setStatus(''); emit('drills'); return; }

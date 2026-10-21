@@ -23,6 +23,8 @@ Lookahead bias is treated as a correctness bug, not a nicety.
 | `Data/record_ibkr.py` | Records live IBKR data in the same on-disk format |
 | `Configs/` | Persisted layout, hotkeys, commands and simulator settings |
 | `botruns/` | Backtests exported from rcbot, drawn on the chart by the Bot window |
+| `Data/ross_lta/` | Ross Cameron labeled setup examples and skip decisions from the Live Trading Archive, exported from RCTrader (see its README) |
+| `Data/ross_replays/` | The Ross drill's trades (`ross_replays.json`, built by `tools/build_ross_replays.py`) and `ross_video_trades.json`: his trades on downloaded days checked frame by frame in his videos (entry second, size, each sale and why, his notes, exit rationale), with the frames under `frames/` |
 
 ## Install
 
