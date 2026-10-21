@@ -247,7 +247,7 @@ The **Settings** window is the central place to manage simulator configuration v
 - **Replay UI**:
 
 ```bash
-python /Users/zizizink/Documents/TradingProject/Simulator/Simulator.py
+python /Users/zizizink/Documents/TradingSim/Simulator/Simulator.py
 ```
 
 Then open `http://127.0.0.1:8000`.
@@ -287,4 +287,4 @@ DATABENTO_API_KEY="$(cat Data/.databento_key)" python3 Data/download_day_databen
   --tz America/New_York \
   --start-time 07:00:00 \
   --end-time 10:30:00 \
-  --out-dir /Users/zizizink/Documents/TradingProject/databento_out
+  --out-dir ~/Documents/TradingData/TradingSim/databento_out

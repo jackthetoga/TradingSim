@@ -58,7 +58,11 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Any, Dict, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -393,7 +397,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--day", required=True, help="YYYY-MM-DD session date (interpreted in --tz).")
     p.add_argument("--symbols", required=True, nargs="+", help="One or more tickers (e.g. MNTS CYN).")
     p.add_argument("--provider", default="polygon", choices=["polygon", "benzinga", "sample"])
-    p.add_argument("--out-dir", default="./databento_out")
+    p.add_argument("--out-dir", default=str(datapaths.DATABENTO_OUT))
     p.add_argument("--tz", default="America/New_York")
     # Window: by default capture the overnight catalyst through the trading day (extended hours).
     p.add_argument("--start-time", default="04:00:00", help="HH:MM:SS in --tz (start of news window).")

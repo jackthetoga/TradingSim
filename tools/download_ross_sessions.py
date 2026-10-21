@@ -29,11 +29,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "Data"))
 sys.path.insert(0, str(ROOT / "Simulator"))
 
 import download_day_databento as dd  # noqa: E402
 from DataCatalog import scan_catalog  # noqa: E402
+import datapaths  # noqa: E402
 
 DEFAULT_LO = 7 * 60
 DEFAULT_HI = 10 * 60 + 30
@@ -109,12 +111,12 @@ def estimate(days: Dict[str, Dict[str, object]]) -> float:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
-    ap.add_argument("--examples", default=str(ROOT / "Data" / "ross_lta" / "ross_lta_setup_examples.jsonl"))
+    ap.add_argument("--examples", default=str(datapaths.ROSS_LTA / "ross_lta_setup_examples.jsonl"))
     ap.add_argument("--youtube", default=None, metavar="TRADES_JSON",
                     help="Take the sessions from his YouTube recap trades instead of the archive labels.")
     ap.add_argument("--days", default=None, metavar="FILE",
                     help="JSON {day: [symbols]} to download instead of every missing day (e.g. a budgeted pick).")
-    ap.add_argument("--out-dir", default=str(ROOT / "databento_out"))
+    ap.add_argument("--out-dir", default=str(datapaths.DATABENTO_OUT))
     ap.add_argument("--estimate", action="store_true", help="Print the Databento cost quote and exit.")
     ap.add_argument("--skip-mbp10", action="store_true")
     ap.add_argument("--shard", default="0/1", help="i/n: take every n-th day starting at i, to run n downloads in parallel.")
@@ -131,7 +133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     days = {k: v for i, (k, v) in enumerate(days.items()) if i % n_shards == shard}
     if args.log is None:
         suffix = f".{shard}" if n_shards > 1 else ""
-        args.log = str(ROOT / "Data" / "ross_replays" / f"download_log{suffix}.json")
+        args.log = str(datapaths.ROSS_REPLAYS_DIR / f"download_log{suffix}.json")
     too_old = [d for d in days if d < dd.DATABENTO_HISTORY_START]
     n_sym = sum(len(v["symbols"]) for v in days.values())
     print(f"{n_sym} missing Ross sessions on {len(days)} days ({len(too_old)} days predate Databento: {too_old})")

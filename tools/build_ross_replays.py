@@ -51,9 +51,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "Simulator"))
 
 from DataCatalog import scan_catalog  # noqa: E402
+import datapaths  # noqa: E402
 
 NS = 1_000_000_000
 ET = ZoneInfo("America/New_York")
@@ -68,7 +70,7 @@ MIN_SHARES = 100        # smaller verified entries are test orders, not trades t
 DUPLICATE_FILL_S = 3    # the same fill in round_trip_fills.csv and tape_fills.csv
 MINUTE_CHECK_S = 60     # a narrated entry's price must trade within this of its minute
 NARRATED_HALF_S = 30    # a narrated HH:MM:SS clock covers this either side
-DEFAULT_ARCHIVE = ROOT.parent / "RCTrader" / "data" / "ross_archive" / "Ross Cameron Live Trading Archive"
+DEFAULT_ARCHIVE = datapaths.ROSS_ARCHIVE
 
 
 def clock_ns(day: str, clock: Optional[str]) -> Optional[Tuple[int, int]]:
@@ -665,12 +667,12 @@ def build(archive: Path, data: Path, examples_path: Path, verified_path: Optiona
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
     ap.add_argument("--archive", default=str(DEFAULT_ARCHIVE))
-    ap.add_argument("--data-dir", default=str(ROOT / "databento_out"))
-    ap.add_argument("--examples", default=str(ROOT / "Data" / "ross_lta" / "ross_lta_setup_examples.jsonl"))
-    ap.add_argument("--verified", default=str(ROOT / "Data" / "ross_replays" / "ross_video_trades.json"))
-    ap.add_argument("--seconds", default=str(ROOT / "Data" / "ross_replays" / "ross_entry_seconds.json"))
-    ap.add_argument("--youtube", default=str(ROOT / "Data" / "ross_youtube" / "ross_youtube_trades.json"))
-    ap.add_argument("--out", default=str(ROOT / "Data" / "ross_replays" / "ross_replays.json"))
+    ap.add_argument("--data-dir", default=str(datapaths.DATABENTO_OUT))
+    ap.add_argument("--examples", default=str(datapaths.ROSS_LTA / "ross_lta_setup_examples.jsonl"))
+    ap.add_argument("--verified", default=str(datapaths.ROSS_REPLAYS_DIR / "ross_video_trades.json"))
+    ap.add_argument("--seconds", default=str(datapaths.ROSS_REPLAYS_DIR / "ross_entry_seconds.json"))
+    ap.add_argument("--youtube", default=str(datapaths.ROSS_YOUTUBE / "ross_youtube_trades.json"))
+    ap.add_argument("--out", default=str(datapaths.ROSS_REPLAYS_DIR / "ross_replays.json"))
     args = ap.parse_args(argv)
     trades, stats = build(Path(args.archive), Path(args.data_dir), Path(args.examples), Path(args.verified),
                           Path(args.seconds), Path(args.youtube))

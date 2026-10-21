@@ -27,10 +27,16 @@ from __future__ import annotations
 import json
 import math
 import random
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+_REPO = Path(__file__).resolve().parent.parent
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 
 MINER_VERSION = 1
 
@@ -1770,7 +1776,7 @@ def _b_walkaway(sessions, rng, P, used, book_fn):
 
 
 # Ross's replayable entries, built by tools/build_ross_replays.py from the Live Trading Archive.
-ROSS_REPLAYS_PATH = Path(__file__).resolve().parent.parent / "Data" / "ross_replays" / "ross_replays.json"
+ROSS_REPLAYS_PATH = datapaths.ROSS_REPLAYS
 _ROSS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 
 SETUP_NAMES: Dict[str, str] = {
@@ -2810,7 +2816,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     from pathlib import Path
 
     ap = argparse.ArgumentParser(description="Pre-mine drill moments for every session (fills the drill bank cache).")
-    ap.add_argument("--data-dir", default=str(Path(__file__).resolve().parent.parent / "databento_out"))
+    ap.add_argument("--data-dir", default=str(datapaths.DATABENTO_OUT))
     args = ap.parse_args(argv)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import Simulator  # noqa: WPS433 - the server owns the tape loader and the cache location

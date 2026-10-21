@@ -60,6 +60,9 @@ import argparse
 import shutil
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -67,7 +70,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR_DEFAULT = PROJECT_ROOT / "databento_out"
+DATA_DIR_DEFAULT = datapaths.DATABENTO_OUT
 
 BOOK_DEPTH = 10
 PRICE_DP = 6  # equities price ticks never need more; guards float representation noise

@@ -40,6 +40,9 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Optional, Sequence
 
 # Make sibling modules importable whether run from repo root or Data/.
@@ -164,7 +167,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--min-dollar-vol", type=float, default=0.0)
 
     # Float
-    p.add_argument("--float-csv", default="Data/float.csv", help="Float cache (read + updated in place).")
+    p.add_argument("--float-csv", default=str(datapaths.FLOAT_CSV), help="Float cache (read + updated in place).")
     p.add_argument("--max-float", type=float, default=None, help="Max float in shares (e.g. 20000000). Omit to skip float filter.")
     p.add_argument("--keep-unknown-float", action="store_true", help="Keep symbols Yahoo has no float for.")
     p.add_argument("--max-float-fetch", type=int, default=200, help="Cap pre-candidates sent to Yahoo (bounds API calls).")
@@ -174,7 +177,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--rank", default="change", choices=["change", "gap", "relvol", "score"])
     p.add_argument("--top-n", type=int, default=10)
     p.add_argument("--out-csv", default="", help="Candidate CSV (default <out-dir>/momentum_candidates.<day>.csv).")
-    p.add_argument("--out-dir", default="./databento_out")
+    p.add_argument("--out-dir", default=str(datapaths.DATABENTO_OUT))
     p.add_argument("--estimate-cost", action="store_true")
 
     # API key
@@ -192,7 +195,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--pairs-csv", default="", help="Optional (day,symbol) inventory CSV to append to.")
     p.add_argument("--skip-clean", action="store_true", help="Don't refresh <out-dir>/clean after downloading.")
-    p.add_argument("--rctrader-dir", default=os.environ.get("RCTRADER_DIR", str(Path.home() / "Documents/RCTrader")),
+    p.add_argument("--rctrader-dir", default=str(datapaths.rctrader_repo()),
                    help="RCTrader checkout providing tools/export_clean_tape.py (TRF phantom-print filter).")
 
     args = p.parse_args(argv)

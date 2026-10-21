@@ -22,8 +22,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common import CFG, HERE, REPO  # noqa: E402
+import datapaths  # noqa: E402  (REPO is on sys.path via common)
 
-DEFAULT_OUT = REPO / "Data" / "ross_replays" / "ross_entry_seconds.json"
+DEFAULT_OUT = datapaths.ROSS_REPLAYS_DIR / "ross_entry_seconds.json"
 
 
 def build_tools(_args):

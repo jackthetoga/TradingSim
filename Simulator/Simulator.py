@@ -23,6 +23,7 @@ import time
 import asyncio
 import re
 import subprocess
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -57,6 +58,10 @@ if STATIC_DIR.is_dir():
 
 # Config persistence (saved to disk)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+
 CONFIGS_DIR = PROJECT_ROOT / "Configs"
 CONFIGS_ALLOWED = {
     "layout": "layout.json",
@@ -65,11 +70,11 @@ CONFIGS_ALLOWED = {
     "settings": "settings.json",
 }
 
-# Default data location (Databento parquet outputs). SIM_DATA_DIR overrides it — the
-# main use is pointing the UI at the TRF-cleaned corpus copy (databento_out/clean,
-# exported by RCTrader tools/export_clean_tape.py) for visual inspection.
+# Default data location (Databento parquet outputs, under TradingData -- see datapaths.py).
+# SIM_DATA_DIR overrides it — the main use is pointing the UI at the TRF-cleaned corpus copy
+# (databento_out/clean, exported by RCTrader tools/export_clean_tape.py) for visual inspection.
 DATA_DIR_DEFAULT = Path(
-    os.environ.get("SIM_DATA_DIR", "") or (PROJECT_ROOT / "databento_out")
+    os.environ.get("SIM_DATA_DIR", "") or datapaths.DATABENTO_OUT
 ).expanduser()
 LOCAL_TZ_NAME_DEFAULT = "America/New_York"
 FIXED_PRICE_SCALE = 1_000_000_000  # legacy: Databento "fixed" price_type uses 1e9 scaling
@@ -112,6 +117,8 @@ DATA_DIR_ALLOWED_ROOTS = tuple(
     p.resolve()
     for p in (
         DATA_DIR_DEFAULT,
+        datapaths.DATABENTO_OUT,
+        datapaths.DATA_FILES,
         PROJECT_ROOT / "Data",
         *(Path(x).expanduser() for x in os.environ.get("SIM_DATA_ROOTS", "").split(os.pathsep) if x.strip()),
     )
@@ -9480,7 +9487,7 @@ def catalog(
 
 def _botruns_root() -> Path:
     """Sibling of the data directory, so a run and the sessions it replayed live together."""
-    return Path(__file__).resolve().parent.parent / "botruns"
+    return datapaths.BOTRUNS
 
 
 def _safe_run_dir(run: str) -> Path:
@@ -9796,7 +9803,7 @@ _BLIND_SESSIONS: Dict[str, Dict[str, Any]] = {}
 
 def _practice_root() -> Path:
     """Sibling of botruns: human practice results live next to the bot's."""
-    return Path(__file__).resolve().parent.parent / "practicesessions"
+    return datapaths.PRACTICESESSIONS
 
 
 def _blind_dir() -> Path:

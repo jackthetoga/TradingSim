@@ -20,8 +20,11 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "Data"))
 sys.path.insert(0, str(ROOT / "Simulator"))
+
+import datapaths  # noqa: E402
 
 dl = pytest.importorskip("download_day_databento")
 
@@ -113,9 +116,9 @@ def test_no_rows_are_lost_or_duplicated_by_the_repair(tmp_path: Path) -> None:
 
 def test_the_shipped_data_is_ascending_per_symbol() -> None:
     """The real corpus must be clean, since the reader's repair is a safety net, not a plan."""
-    files = sorted((ROOT / "databento_out").glob("*.parquet"))
+    files = sorted(datapaths.DATABENTO_OUT.glob("*.parquet"))
     if not files:
-        pytest.skip("no downloaded data in this checkout")
+        pytest.skip(f"no downloaded data under {datapaths.DATABENTO_OUT}")
     offenders = []
     for f in files:
         t = pq.read_table(f)

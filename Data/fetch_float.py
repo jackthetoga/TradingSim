@@ -38,6 +38,9 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Iterable, Optional, Sequence
 
 
@@ -133,7 +136,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--candidates-csv", default="", help="momentum_candidates.<day>.csv (reads 'symbol').")
     p.add_argument("--candidates-glob", default="", help="Glob of candidate CSVs, e.g. 'databento_out/momentum_candidates.*.csv'.")
     p.add_argument("--pairs-csv", default="", help="downloaded_pairs-style CSV (reads 'symbol').")
-    p.add_argument("--out", default="Data/float.csv", help="Output float CSV path.")
+    p.add_argument("--out", default=str(datapaths.FLOAT_CSV), help="Output float CSV path.")
     p.add_argument("--refresh", action="store_true", help="Re-fetch symbols even if already present in --out.")
     p.add_argument("--sleep", type=float, default=0.4, help="Delay between requests (be polite to Yahoo).")
     args = p.parse_args(argv)

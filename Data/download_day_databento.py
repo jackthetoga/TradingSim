@@ -6,7 +6,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 import shutil
 import tempfile
 from typing import Sequence
@@ -1025,7 +1029,7 @@ def download_day(
     *,
     day: str,                  # "YYYY-MM-DD" (treated as US/Eastern session date)
     symbols: Sequence[str],
-    out_dir: str = "./databento_out",
+    out_dir: str = str(datapaths.DATABENTO_OUT),
     window: SessionWindow = SessionWindow(),
     download_trades: bool = True,
     download_ohlcv1s: bool = True,
@@ -1134,7 +1138,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Download a window of Databento data to Parquet (safe for small tests).")
     p.add_argument("--day", required=True, help="YYYY-MM-DD (session date, interpreted in America/New_York by default)")
     p.add_argument("--symbols", required=True, nargs="+", help="One or more raw symbols (e.g. MNTS)")
-    p.add_argument("--out-dir", default="./databento_out")
+    p.add_argument("--out-dir", default=str(datapaths.DATABENTO_OUT))
     p.add_argument("--tz", default="America/New_York")
     p.add_argument("--start-time", default="09:30:00", help="HH:MM:SS in --tz (e.g. 09:30:00)")
     p.add_argument("--end-time", default="09:33:00", help="HH:MM:SS in --tz (e.g. 09:33:00 for a 3-min test)")

@@ -6,7 +6,7 @@ Quick sanity-check tool for Databento `trades` parquet files.
 Examples:
   /Users/zizizink/miniforge3/envs/TradingProject/bin/python Data/inspect_trades_parquet.py \
     --day 2026-01-06 --symbol ALMS --start-time 07:35:00 --end-time 07:38:00 \
-    --data-dir /Users/zizizink/Documents/TradingProject/databento_out
+    --data-dir ~/Documents/TradingData/TradingSim/databento_out
 """
 
 from __future__ import annotations
@@ -14,7 +14,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from zoneinfo import ZoneInfo
 
 import pyarrow.compute as pc
@@ -89,7 +93,7 @@ def main() -> None:
     ap.add_argument("--tz", default="America/New_York", help="Timezone for start/end times (default: America/New_York)")
     ap.add_argument(
         "--data-dir",
-        default="/Users/zizizink/Documents/TradingProject/databento_out",
+        default=str(datapaths.DATABENTO_OUT),
         help="Directory containing EQUS.MINI.<day>.trades.parquet",
     )
     args = ap.parse_args()

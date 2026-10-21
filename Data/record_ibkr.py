@@ -80,6 +80,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
@@ -88,7 +91,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR_DEFAULT = PROJECT_ROOT / "databento_out"
+DATA_DIR_DEFAULT = datapaths.DATABENTO_OUT
 SPOOL_DIRNAME = ".ibkr_spool"
 
 BOOK_DEPTH = 10

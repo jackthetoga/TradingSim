@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -13,16 +14,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 HERE = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
 
 
 @dataclass
 class Config:
-    archive: Path = REPO.parent / "RCTrader" / "data" / "ross_archive" / "Ross Cameron Live Trading Archive"
-    cache: Path = Path(os.environ.get("ROSS_OCR_CACHE") or REPO / "Data" / "ross_ocr_cache")
-    data_dir: Path = REPO / "databento_out"
-    examples: Path = REPO / "Data" / "ross_lta" / "ross_lta_setup_examples.jsonl"
+    archive: Path = datapaths.ROSS_ARCHIVE
+    cache: Path = Path(os.environ.get("ROSS_OCR_CACHE") or datapaths.ROSS_OCR_CACHE)
+    data_dir: Path = datapaths.DATABENTO_OUT
+    examples: Path = datapaths.ROSS_LTA / "ross_lta_setup_examples.jsonl"
     manifest: Path = HERE / "videos.json"
     workers: int = 6
     _tapes: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=dict, repr=False)

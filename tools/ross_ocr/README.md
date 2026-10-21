@@ -7,7 +7,7 @@ our tape when the burst is unambiguous, and writes `Data/ross_replays/ross_entry
 `tools/build_ross_replays.py` picks that file up through `--seconds`.
 
 Everything it reads or writes besides the code is course content or derived from it: the OCR
-caches live in `Data/ross_ocr_cache/` and the output in `Data/ross_replays/`, and both are
+caches live in `Data/ross_ocr_cache/` (all `Data/ross_*` and `databento_out/` paths here are under `~/Documents/TradingData/TradingSim/`) and the output in `Data/ross_replays/`, and both are
 gitignored. Keep it that way.
 
 ## Requirements

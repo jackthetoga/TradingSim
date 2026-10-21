@@ -8,6 +8,16 @@ occurred, so you can rehearse entries and exits with realistic quotes, queues an
 The design goal is that **nothing on screen is information you could not have had at that moment**.
 Lookahead bias is treated as a correctness bug, not a nicety.
 
+## Where data lives
+
+All data lives outside the checkout, in `~/Documents/TradingData/TradingSim/` (override the root
+with the `TRADING_DATA_DIR` environment variable; `datapaths.py` is the single source of truth, and
+RCTrader's `rcbot/paths.py` mirrors it). Everywhere this README and the script docstrings say
+`databento_out/`, `botruns/`, `practicesessions/`, `databento_test/`, `vendor_ohlcv_backup/`,
+`Data/float.csv`, `Data/downloaded_pairs.*.csv` or `Data/ross_*`, read it as relative to that
+folder. The `Data/*.py` scripts stay in the repo. API keys (`.env`, `Data/.databento_key`) stay in
+the checkout and are git-ignored.
+
 ## Layout
 
 | Path | Purpose |
@@ -57,7 +67,7 @@ python Simulator/Simulator.py                      # http://127.0.0.1:8000
 HOST=0.0.0.0 PORT=9000 python Simulator/Simulator.py
 ```
 
-The server reads sessions from `./databento_out` by default. Point it elsewhere with the `data_dir`
+The server reads sessions from `~/Documents/TradingData/TradingSim/databento_out` by default. Point it elsewhere with the `data_dir`
 query parameter; paths are validated and confined, so it will refuse to escape the project root.
 
 ### React UI (`web/`)
@@ -87,7 +97,7 @@ Download a single session:
 ```bash
 export DATABENTO_API_KEY=...
 python Data/download_day_databento.py --day 2026-01-13 --symbols IOTR \
-    --start-time 07:00:00 --end-time 20:00:00 --out-dir ./databento_out
+    --start-time 07:00:00 --end-time 20:00:00 --out-dir ~/Documents/TradingData/TradingSim/databento_out
 ```
 
 Screen for candidates and download the winners in one pass:
@@ -95,7 +105,7 @@ Screen for candidates and download the winners in one pass:
 ```bash
 python Data/run_pipeline.py --day 2026-01-13 \
     --min-change-pct 20 --min-rel-vol 5 --max-price 20 \
-    --max-float 20000000 --float-csv Data/float.csv \
+    --max-float 20000000 --float-csv ~/Documents/TradingData/TradingSim/Data/float.csv \
     --top-n 5 --download
 ```
 

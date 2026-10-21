@@ -18,7 +18,11 @@ import csv
 import json
 import re
 from dataclasses import asdict, dataclass
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
@@ -209,7 +213,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="List downloaded symbols/dates from databento_out (offline).")
     p.add_argument(
         "--data-dir",
-        default="/Users/zizizink/Documents/TradingProject/databento_out",
+        default=str(datapaths.DATABENTO_OUT),
         help="Path to databento output directory",
     )
     p.add_argument(

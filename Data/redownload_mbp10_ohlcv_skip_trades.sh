@@ -13,15 +13,17 @@ set -euo pipefail
 #   bash Data/redownload_mbp10_ohlcv_skip_trades.sh
 #
 # Optional overrides:
-#   PAIRS_CSV=Data/downloaded_pairs.all.csv OUT_DIR=./databento_out START_TIME=07:00:00 END_TIME=10:30:00 bash Data/redownload_mbp10_ohlcv_skip_trades.sh
+#   PAIRS_CSV=~/Documents/TradingData/TradingSim/Data/downloaded_pairs.all.csv OUT_DIR=~/Documents/TradingData/TradingSim/databento_out START_TIME=07:00:00 END_TIME=10:30:00 bash Data/redownload_mbp10_ohlcv_skip_trades.sh
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PYTHON="${PYTHON:-/Users/zizizink/miniforge3/envs/TradingProject/bin/python}"
 DOWNLOAD_PY="${DOWNLOAD_PY:-$ROOT_DIR/Data/download_day_databento.py}"
 
-PAIRS_CSV="${PAIRS_CSV:-$ROOT_DIR/Data/downloaded_pairs.all.csv}"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/databento_out}"
+# Data lives under TradingData, not in the checkout (see datapaths.py).
+SIM_DATA="${TRADING_DATA_DIR:-$HOME/Documents/TradingData}/TradingSim"
+PAIRS_CSV="${PAIRS_CSV:-$SIM_DATA/Data/downloaded_pairs.all.csv}"
+OUT_DIR="${OUT_DIR:-$SIM_DATA/databento_out}"
 TZ="${TZ:-America/New_York}"
 START_TIME="${START_TIME:-07:00:00}"
 END_TIME="${END_TIME:-10:30:00}"
