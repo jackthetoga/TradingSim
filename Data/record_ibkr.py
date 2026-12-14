@@ -7,12 +7,12 @@ parquet layout the Simulator already replays.
 
 The Simulator's read path is purely file/schema driven (see Simulator._load_booktape and
 Simulator/DataCatalog.scan_catalog), so nothing here touches the Simulator itself. We just
-produce the same four files Data/download_day_databento.py produces:
+produce the same schemas as Data/download_day_databento.py. Default feed names:
 
-    XNAS.ITCH.<DAY>.mbp-10.parquet          ts_event, symbol, {bid,ask}_{px,sz}_00..09
-    EQUS.MINI.<DAY>.trades.parquet          ts_event, symbol, price, size (+ exchange, ts_recv)
-    EQUS.MINI.<DAY>.ohlcv-1s.parquet        ts_event, symbol, open, high, low, close, volume
-    EQUS.MINI.<DAY>.ohlcv-{10s,1m,5m}.parquet   (built from the 1s file)
+    IBKR.SMARTDEPTH.<DAY>.mbp-10.parquet   ts_event, symbol, {bid,ask}_{px,sz}_00..09
+    IBKR.ALLLAST.<DAY>.trades.parquet      ts_event, symbol, price, size (+ exchange, ts_recv)
+    IBKR.TRADES.<DAY>.ohlcv-1s.parquet     ts_event, symbol, open, high, low, close, volume
+    IBKR.TRADES.<DAY>.ohlcv-{10s,1m,5m}.parquet   (built from the 1s file)
 
 Two IBKR quirks drive the design, and both are worth understanding before trusting the output:
 
@@ -83,6 +83,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files as market  # noqa: E402
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
@@ -346,10 +347,26 @@ def read_spool(path: Path, schema: pa.Schema) -> pa.Table:
         _log(f"  warning: {path.name} truncated; recovered {len(batches)} batch(es) ({exc})")
     if not batches:
         return schema.empty_table()
-    return pa.Table.from_batches(batches, schema=schema)
+    return pa.Table.from_batches(batches, schema=schema.with_metadata(reader.schema.metadata))
 
 
-def read_spools(paths: Sequence[Path], schema: pa.Schema) -> pa.Table:
+def _spool_source(tables: Sequence[pa.Table], legacy_source: Optional[str] = None) -> str:
+    """A restart or --finalize-only must not change the recorded subscription."""
+    sources = {
+        (t.schema.metadata or {}).get(b"market_source", b"").decode() or legacy_source
+        for t in tables
+    }
+    if None in sources:
+        raise ValueError(
+            "Unlabelled IBKR spool. For --finalize-only specify the original --tick-type "
+            "and --smart-depth or --no-smart-depth."
+        )
+    if len(sources) != 1:
+        raise ValueError(f"Conflicting IBKR spool sources: {sources}")
+    return sources.pop()
+
+
+def read_spools(paths: Sequence[Path], schema: pa.Schema, legacy_source: Optional[str] = None) -> pa.Table:
     """
     Concatenate every spool segment for one symbol.
 
@@ -361,7 +378,8 @@ def read_spools(paths: Sequence[Path], schema: pa.Schema) -> pa.Table:
     tables = [t for t in tables if t.num_rows]
     if not tables:
         return schema.empty_table()
-    return pa.concat_tables(tables)
+    source = _spool_source(tables, legacy_source)
+    return pa.concat_tables(tables).replace_schema_metadata({"market_source": source})
 
 
 def spool_paths(spool_dir: Path, symbol: str, kind: str) -> List[Path]:
@@ -386,6 +404,10 @@ def _new_run_id() -> str:
     return datetime.now(ET).strftime("%H%M%S")
 
 
+def _subscription_sources(smart_depth: bool, tick_type: str) -> Tuple[str, str]:
+    return ("IBKR.SMARTDEPTH" if smart_depth else "IBKR.DEPTH", f"IBKR.{tick_type.upper()}")
+
+
 @dataclass
 class SymbolRecorder:
     symbol: str
@@ -393,6 +415,8 @@ class SymbolRecorder:
     run_id: str = field(default_factory=_new_run_id)
     snapshot_interval_ns: int = 0
     depth: int = BOOK_DEPTH
+    smart_depth: bool = True
+    tick_type: str = "AllLast"
 
     _mbp_spool: SpoolWriter = field(init=False)
     _trd_spool: SpoolWriter = field(init=False)
@@ -404,8 +428,13 @@ class SymbolRecorder:
 
     def __post_init__(self) -> None:
         seg = self.spool_dir / self.symbol
-        self._mbp_spool = SpoolWriter(seg / f"mbp10.{self.run_id}.arrow", MBP10_SPOOL_SCHEMA)
-        self._trd_spool = SpoolWriter(seg / f"trades.{self.run_id}.arrow", TRADES_SPOOL_SCHEMA)
+        book, tape = _subscription_sources(self.smart_depth, self.tick_type)
+        self._mbp_spool = SpoolWriter(
+            seg / f"mbp10.{self.run_id}.arrow", MBP10_SPOOL_SCHEMA.with_metadata({"market_source": book})
+        )
+        self._trd_spool = SpoolWriter(
+            seg / f"trades.{self.run_id}.arrow", TRADES_SPOOL_SCHEMA.with_metadata({"market_source": tape})
+        )
 
     def on_book(self, ts_local_ns: int, bids: Sequence[Any], asks: Sequence[Any]) -> None:
         """Aggregate the current depth rows and spool a snapshot if the top of book changed."""
@@ -680,7 +709,7 @@ def merge_into_day_file(
     _log(f"  wrote {path.name}  ({combined.num_rows:,} rows)")
 
 
-def _build_higher_timeframes(out_dir: Path, day: str) -> None:
+def _build_higher_timeframes(src: Path, destinations: Sequence[Path]) -> None:
     """Derive 10s/1m/5m bars using the same builder the Databento downloader uses."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
@@ -689,20 +718,30 @@ def _build_higher_timeframes(out_dir: Path, day: str) -> None:
         _log(f"  skipping 10s/1m/5m bars: {exc}")
         return
 
-    src = out_dir / f"EQUS.MINI.{day}.ohlcv-1s.parquet"
     if not src.exists():
         return
-    for tf, freq in (("10s", "10s"), ("1m", "1min"), ("5m", "5min")):
-        dst = out_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
+    for dst, freq in zip(destinations, ("10s", "1min", "5min")):
         try:
             build_bars_from_ohlcv_1s(src, dst, freq=freq)
             _log(f"  wrote {dst.name}")
         except Exception as exc:  # noqa: BLE001 - a bad bar build must not lose the raw capture
-            _log(f"  failed to build {tf} bars: {exc}")
+            _log(f"  failed to build {freq} bars: {exc}")
+
+
+def _output_paths(out_dir: Path, day: str, book_source: str, tape_source: str) -> Tuple[Path, Path, List[Path]]:
+    """Check all products before capture and again before replacing any day file."""
+    book = market.resolve(out_dir, day, market.BOOK, source=book_source)
+    tape = market.resolve(out_dir, day, market.TAPE, source=tape_source)
+    seconds = market.resolve(out_dir, day, "ohlcv-1s", source="IBKR.TRADES")
+    # A legacy 1s file may also contain rows recorded by another provider.
+    rollup_source = market.parse(seconds).source or "DERIVED.BARS"
+    rollups = [market.resolve(out_dir, day, kind, source=rollup_source) for kind in market.BARS[1:]]
+    return book, tape, [seconds, *rollups]
 
 
 def finalize(
-    out_dir: Path, day: str, symbols: Sequence[str] = (), *, clock_mode: str = "clamped"
+    out_dir: Path, day: str, symbols: Sequence[str] = (), *, clock_mode: str = "clamped",
+    smart_depth: Optional[bool] = None, tick_type: Optional[str] = None,
 ) -> None:
     """
     Convert spooled Arrow streams into the Simulator's parquet layout.
@@ -723,11 +762,13 @@ def finalize(
 
     _log(f"Finalizing {day} -> {out_dir}")
 
+    legacy_book = None if smart_depth is None else ("IBKR.SMARTDEPTH" if smart_depth else "IBKR.DEPTH")
+    legacy_tape = f"IBKR.{tick_type.upper()}" if tick_type else None
     mbp_spools = {
-        s: read_spools(spool_paths(spool_dir, s, "mbp10"), MBP10_SPOOL_SCHEMA) for s in symbols
+        s: read_spools(spool_paths(spool_dir, s, "mbp10"), MBP10_SPOOL_SCHEMA, legacy_book) for s in symbols
     }
     trd_spools = {
-        s: read_spools(spool_paths(spool_dir, s, "trades"), TRADES_SPOOL_SCHEMA) for s in symbols
+        s: read_spools(spool_paths(spool_dir, s, "trades"), TRADES_SPOOL_SCHEMA, legacy_tape) for s in symbols
     }
 
     # One offset for the whole session, across all symbols: it models the feed's transport latency,
@@ -774,26 +815,30 @@ def finalize(
         _log("Nothing captured; no parquet written.")
         return
 
+    # Resolve the entire set first: a conflict in the last product must not change the first.
+    book_source = _spool_source([mbp_spools[s] for s in recorded])
+    tape_source = _spool_source([trd_spools[s] for s in recorded])
+    book, tape, bars = _output_paths(out_dir, day, book_source, tape_source)
     out_dir.mkdir(parents=True, exist_ok=True)
     merge_into_day_file(
-        out_dir / f"XNAS.ITCH.{day}.mbp-10.parquet",
+        book,
         pa.concat_tables(mbp_tables),
         recorded,
         MBP10_REQUIRED,
     )
     merge_into_day_file(
-        out_dir / f"EQUS.MINI.{day}.trades.parquet",
+        tape,
         pa.concat_tables(trd_tables),
         recorded,
         TRADES_REQUIRED,
     )
     merge_into_day_file(
-        out_dir / f"EQUS.MINI.{day}.ohlcv-1s.parquet",
+        bars[0],
         pa.concat_tables(ohlcv_tables),
         recorded,
         OHLCV_REQUIRED,
     )
-    _build_higher_timeframes(out_dir, day)
+    _build_higher_timeframes(bars[0], bars[1:])
     _log(f"Done. Load in the Simulator as: {', '.join(f'{s} {day}' for s in recorded)}")
 
 
@@ -903,7 +948,8 @@ class IBKRSession:
         rec = self.recorders.get(symbol)
         if rec is None:
             rec = SymbolRecorder(
-                symbol, self.spool_dir, self.run_id, snapshot_interval_ns=self._interval_ns
+                symbol, self.spool_dir, self.run_id, snapshot_interval_ns=self._interval_ns,
+                smart_depth=self.args.smart_depth, tick_type=self.args.tick_type,
             )
             self.recorders[symbol] = rec
         self._by_conid[contract.conId] = rec
@@ -1343,7 +1389,10 @@ class _FakeLevel:
     marketMaker: str = "TEST"
 
 
-def selftest(out_dir: Path, day: str, symbols: Sequence[str], seconds: int = 120) -> None:
+def selftest(
+    out_dir: Path, day: str, symbols: Sequence[str], seconds: int = 120, *,
+    smart_depth: bool = True, tick_type: str = "AllLast",
+) -> None:
     """
     Drive the full spool -> finalize -> parquet path with synthetic data.
 
@@ -1362,7 +1411,7 @@ def selftest(out_dir: Path, day: str, symbols: Sequence[str], seconds: int = 120
     latency_ns = 45_000_000  # pretend the feed runs 45ms behind
 
     for si, sym in enumerate(symbols):
-        rec = SymbolRecorder(sym, spool_dir)
+        rec = SymbolRecorder(sym, spool_dir, smart_depth=smart_depth, tick_type=tick_type)
         price = 3.0 + si
         for sec in range(seconds):
             for _ in range(rng.randint(3, 12)):
@@ -1400,13 +1449,14 @@ def _verify(out_dir: Path, day: str, symbols: Sequence[str]) -> None:
     # Only the columns the Simulator actually reads are checked: a day file merged alongside
     # Databento data legitimately carries extra columns beyond our canonical schema.
     expected = {
-        f"XNAS.ITCH.{day}.mbp-10.parquet": (MBP10_SCHEMA, MBP10_REQUIRED),
-        f"EQUS.MINI.{day}.trades.parquet": (TRADES_SCHEMA, TRADES_REQUIRED),
-        f"EQUS.MINI.{day}.ohlcv-1s.parquet": (OHLCV_1S_SCHEMA, OHLCV_REQUIRED),
+        market.BOOK: (MBP10_SCHEMA, MBP10_REQUIRED),
+        market.TAPE: (TRADES_SCHEMA, TRADES_REQUIRED),
+        "ohlcv-1s": (OHLCV_1S_SCHEMA, OHLCV_REQUIRED),
     }
     ok = True
-    for name, (schema, required) in expected.items():
-        path = out_dir / name
+    for kind, (schema, required) in expected.items():
+        path = market.resolve(out_dir, day, kind)
+        name = path.name
         if not path.exists():
             _log(f"  MISSING {name}")
             ok = False
@@ -1424,7 +1474,7 @@ def _verify(out_dir: Path, day: str, symbols: Sequence[str]) -> None:
             ok = False
 
     for tf in ("10s", "1m", "5m"):
-        p = out_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
+        p = market.resolve(out_dir, day, f"ohlcv-{tf}")
         if not p.exists():
             _log(f"  MISSING ohlcv-{tf}")
             ok = False
@@ -1481,12 +1531,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "fuller coverage of 10 distinct price levels -- lower it if TWS rejects the request",
     )
     p.add_argument(
-        "--no-smart-depth",
-        dest="smart_depth",
-        action="store_false",
-        help="Request single-venue depth instead of the cross-exchange aggregate",
+        "--smart-depth",
+        action=argparse.BooleanOptionalAction,
+        help="Request aggregated depth (default); --no-smart-depth requests single-venue depth",
     )
-    p.add_argument("--tick-type", default="AllLast", choices=["Last", "AllLast"])
+    p.add_argument("--tick-type", choices=["Last", "AllLast"], help="Trade feed (default: AllLast)")
     p.add_argument(
         "--snapshot-ms",
         type=float,
@@ -1546,6 +1595,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--probe-seconds", type=float, default=20.0, help="How long --probe samples data")
 
     args = p.parse_args(argv)
+    if not args.finalize_only or args.selftest or args.probe:
+        if args.smart_depth is None:
+            args.smart_depth = True
+        if args.tick_type is None:
+            args.tick_type = "AllLast"
     args.symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
     if not args.day:
         args.day = datetime.now(ET).strftime("%Y-%m-%d")
@@ -1555,8 +1609,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
+    if args.selftest or not (args.probe or args.finalize_only):
+        _output_paths(args.out_dir, args.day, *_subscription_sources(args.smart_depth, args.tick_type))
+
     if args.selftest:
-        selftest(args.out_dir, args.day, args.symbols or ["TEST", "TSTB"])
+        selftest(args.out_dir, args.day, args.symbols or ["TEST", "TSTB"],
+                 smart_depth=args.smart_depth, tick_type=args.tick_type)
         return 0
 
     if args.probe:
@@ -1566,7 +1624,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.finalize_only:
         # No --symbols means "everything in the spool", which is the norm after an interactive run.
-        finalize(args.out_dir, args.day, args.symbols, clock_mode=args.clock_mode)
+        finalize(args.out_dir, args.day, args.symbols, clock_mode=args.clock_mode,
+                 smart_depth=args.smart_depth, tick_type=args.tick_type)
         return 0
 
     if len(args.symbols) > args.max_depth_subs:

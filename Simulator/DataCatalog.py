@@ -11,21 +11,24 @@ This is used by the Simulator UI to populate a dropdown that can quickly load re
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+_REPO = Path(__file__).resolve().parents[1]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+import market_files  # noqa: E402
 
 try:
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore
-
-
-_TF_PREF: Tuple[str, ...] = ("1s", "10s", "1m", "5m")
 
 
 @dataclass(frozen=True)
@@ -97,49 +100,24 @@ def _earliest_ts_by_symbol(
     return out
 
 
-def _pick_best_ohlcv_file(data_dir: Path, day: str) -> Optional[Tuple[Path, str]]:
-    for tf in _TF_PREF:
-        p = data_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
-        if p.exists():
-            return p, tf
-    return None
-
-
 def scan_catalog(data_dir: Path, tz_name: str = "America/New_York") -> List[CatalogItem]:
     """
     Build a list of CatalogItem entries from the directory.
     We group by day (derived from OHLCV filenames), then compute min ts per symbol for that day.
     """
-    data_dir = Path(data_dir)
-    if not data_dir.exists():
-        return []
-
-    # Discover days from OHLCV filenames.
-    days: List[str] = []
-    for p in data_dir.glob("EQUS.MINI.*.ohlcv-*.parquet"):
-        name = p.name
-        # EQUS.MINI.YYYY-MM-DD.ohlcv-<tf>.parquet
-        parts = name.split(".")
-        if len(parts) < 4:
-            continue
-        day = parts[2]
-        if len(day) == 10 and day[4] == "-" and day[7] == "-":
-            days.append(day)
-
-    days = sorted(set(days))
+    days: Dict[str, Dict[str, Path]] = {}
+    for day, kind, path in market_files.discover(data_dir):
+        days.setdefault(day, {})[kind] = path
 
     items: List[CatalogItem] = []
-    for day in days:
+    for day, files in days.items():
         # Require the core simulator inputs to exist for this day; otherwise it's not loadable.
-        mbp_path = data_dir / f"XNAS.ITCH.{day}.mbp-10.parquet"
-        trd_path = data_dir / f"EQUS.MINI.{day}.trades.parquet"
-        if not (mbp_path.exists() and trd_path.exists()):
+        if market_files.BOOK not in files or market_files.TAPE not in files:
             continue
 
-        picked = _pick_best_ohlcv_file(data_dir, day)
-        if not picked:
+        ohl_path = next((files[k] for k in market_files.BARS if k in files), None)
+        if ohl_path is None:
             continue
-        ohl_path, _tf = picked
         try:
             pf = pq.ParquetFile(ohl_path)
             schema_names = set(pf.schema.names)

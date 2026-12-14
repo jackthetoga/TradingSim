@@ -3,8 +3,7 @@ Data/backfill_bars_from_trades.py
 
 Make every day that rcbot can replay also openable in the Simulator.
 
-rcbot needs two files for a session -- `XNAS.ITCH.<DAY>.mbp-10.parquet` and
-`EQUS.MINI.<DAY>.trades.parquet` -- while `Simulator/DataCatalog.py` additionally requires an
+rcbot needs a daily depth book and trade tape, while `Simulator/DataCatalog.py` additionally requires an
 `ohlcv-*` parquet and silently drops any day without one. Downloads made with
 `redownload_mbp10_ohlcv_skip_trades.sh` and friends have left days with depth and tape but no
 bars, so the corpus rcbot reports and the sessions the dropdown offers have drifted apart.
@@ -20,12 +19,12 @@ for 10s/1m/5m. No API key, no network, no extra Databento spend.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files as market  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -37,18 +36,15 @@ from download_day_databento import (  # noqa: E402
 )
 
 DEFAULT_OUT_DIR = datapaths.DATABENTO_OUT
-_DAY_RE = re.compile(r"^EQUS\.MINI\.(\d{4}-\d{2}-\d{2})\.trades\.parquet$")
 _DERIVED = (("10s", build_10s_bars_from_ohlcv_1s), ("1m", build_1m_bars_from_ohlcv_1s), ("5m", build_5m_bars_from_ohlcv_1s))
 
 
 def replayable_days(out_dir: Path) -> list[str]:
     """Days rcbot can replay: tape plus depth. Mirrors rcbot/sources/replay.py:catalog."""
-    days = []
-    for p in sorted(out_dir.glob("EQUS.MINI.*.trades.parquet")):
-        m = _DAY_RE.match(p.name)
-        if m and (out_dir / f"XNAS.ITCH.{m.group(1)}.mbp-10.parquet").exists():
-            days.append(m.group(1))
-    return days
+    return [
+        day for day, _, _ in market.discover(out_dir, market.TAPE)
+        if market.resolve(out_dir, day, market.BOOK).is_file()
+    ]
 
 
 def missing_bars(out_dir: Path, day: str) -> list[str]:
@@ -56,27 +52,35 @@ def missing_bars(out_dir: Path, day: str) -> list[str]:
     return [
         tf
         for tf in ("1s", "10s", "1m", "5m")
-        if not (out_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet").exists()
+        if not market.resolve(out_dir, day, f"ohlcv-{tf}").is_file()
     ]
 
 
 def backfill_day(out_dir: Path, day: str, *, force: bool = False) -> list[str]:
     """Build whichever bar files are absent for `day`. Returns the timeframes written."""
-    trades = out_dir / f"EQUS.MINI.{day}.trades.parquet"
+    trades = market.resolve(out_dir, day, market.TAPE)
     if not trades.exists():
         raise FileNotFoundError(trades)
 
+    # Validate every write before --force can replace any part of the day.
+    missing = missing_bars(out_dir, day)
+    build_1s = force or "1s" in missing
+    source = "DERIVED.TRADES" if build_1s else None
+    ohlcv_1s = market.resolve(out_dir, day, "ohlcv-1s", source=source)
+    rollup_source = source or market.parse(ohlcv_1s).source or "DERIVED.BARS"
+    targets = [
+        (tf, builder, market.resolve(out_dir, day, f"ohlcv-{tf}", source=rollup_source))
+        for tf, builder in _DERIVED if force or tf in missing
+    ]
+
     written: list[str] = []
-    ohlcv_1s = out_dir / f"EQUS.MINI.{day}.ohlcv-1s.parquet"
-    if force or not ohlcv_1s.exists():
+    if build_1s:
         build_ohlcv_1s_from_trades(trades, ohlcv_1s)
         written.append("1s")
 
-    for tf, builder in _DERIVED:
-        dst = out_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
-        if force or not dst.exists():
-            builder(ohlcv_1s, dst)
-            written.append(tf)
+    for tf, builder, dst in targets:
+        builder(ohlcv_1s, dst)
+        written.append(tf)
     return written
 
 

@@ -63,6 +63,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files  # noqa: E402
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -384,12 +385,18 @@ def verify(path: Path) -> bool:
     return ok
 
 
-def _day_files(data_dir: Path) -> Dict[str, Path]:
+def _day_files(data_dir: Path, *, for_repair: bool = False) -> Dict[str, Path]:
     out: Dict[str, Path] = {}
-    for p in sorted(data_dir.glob("XNAS.ITCH.*.mbp-10.parquet")):
-        parts = p.name.split(".")
-        if len(parts) >= 4 and len(parts[2]) == 10:
-            out[parts[2]] = p
+    for day, _, path in market_files.discover(data_dir, market_files.BOOK):
+        # Preserve legacy discovery. Only the combined Databento product can
+        # represent the concatenated venue runs this repair knows how to fix.
+        if market_files.parse(path).source not in (None, market_files.DEPTH):
+            continue
+        # Replacing a link would separate it from the other copy of the book.
+        if for_repair and (path.is_symlink() or path.stat().st_nlink > 1):
+            _log(f"Skipping linked book: {path}")
+            continue
+        out[day] = path
     return out
 
 
@@ -436,10 +443,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         consolidate(args.venues, args.out, depth=args.depth)
         return 0 if verify(args.out) else 1
 
-    days = _day_files(args.data_dir)
+    days = _day_files(args.data_dir, for_repair=args.repair and not args.check)
     if args.day:
         if args.day not in days:
-            _log(f"No XNAS.ITCH.{args.day}.mbp-10.parquet in {args.data_dir}")
+            _log(f"No eligible MBP-10 file for {args.day} in {args.data_dir}")
             return 2
         days = {args.day: days[args.day]}
     elif not args.all:

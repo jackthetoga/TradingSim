@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files  # noqa: E402
 from zoneinfo import ZoneInfo
 
 import pyarrow.compute as pc
@@ -94,13 +95,13 @@ def main() -> None:
     ap.add_argument(
         "--data-dir",
         default=str(datapaths.DATABENTO_OUT),
-        help="Directory containing EQUS.MINI.<day>.trades.parquet",
+        help="Directory containing daily trades parquet files",
     )
     args = ap.parse_args()
 
     data_dir = Path(args.data_dir)
-    trades_p = data_dir / f"EQUS.MINI.{args.day}.trades.parquet"
-    if not trades_p.exists():
+    trades_p = market_files.resolve(data_dir, args.day, market_files.TAPE)
+    if not trades_p.is_file():
         raise SystemExit(f"Missing trades parquet: {trades_p}")
 
     window = _parse_window(args.day, args.start_time, args.end_time, args.tz)

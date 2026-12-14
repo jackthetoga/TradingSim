@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files  # noqa: E402
 HERE = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
 
@@ -55,8 +56,8 @@ def day0(day: str) -> int:
 def _tape(day: str, sym: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     k = (day, sym)
     if k not in CFG._tapes:
-        tab = pq.read_table(CFG.data_dir / f"EQUS.MINI.{day}.trades.parquet", columns=["ts_event", "price", "size"],
-                            filters=[("symbol", "=", sym)])
+        path = market_files.resolve(CFG.data_dir, day, market_files.TAPE)
+        tab = pq.read_table(path, columns=["ts_event", "price", "size"], filters=[("symbol", "=", sym)])
         ts = tab["ts_event"]
         if pa.types.is_timestamp(ts.type):
             ts = ts.cast(pa.timestamp("ns")).cast(pa.int64())

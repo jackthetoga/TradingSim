@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files as market  # noqa: E402
 import shutil
 import tempfile
 from typing import Sequence
@@ -624,6 +625,9 @@ def fetch_with_dataset_fallback(
     )
 
 
+DEPTH_DATASETS = ("XNAS.ITCH", "EDGX.PITCH", "BATS.PITCH")
+
+
 def fetch_mbp10_multi_venue_combined(
     client: db.Historical,
     *,
@@ -633,14 +637,12 @@ def fetch_mbp10_multi_venue_combined(
     out_dir: Path,
     day: str,
     overwrite: bool = False,
-    datasets: Sequence[str] = ("XNAS.ITCH", "EDGX.PITCH", "BATS.PITCH"),
+    datasets: Sequence[str] = DEPTH_DATASETS,
 ) -> Path:
     """
     Download MBP-10 from multiple venues and consolidate into a single simulator-compatible file.
 
-    The simulator expects the filename pattern `XNAS.ITCH.<DAY>.mbp-10.parquet` regardless of
-    where the depth was sourced from. We therefore download each venue into temporary parquet
-    files, then build one consolidated book at the compatibility filename.
+    The final filename identifies the requested venue set. Per-venue files stay temporary.
 
     This used to row-concatenate the venue files, which produced venue 1's entire session followed
     by venue 2's and then venue 3's. That is not a consolidated book and it is not time-ordered, so
@@ -651,7 +653,13 @@ def fetch_mbp10_multi_venue_combined(
     out_dir = Path(out_dir)
     _ensure_dir(out_dir)
 
-    combined = out_dir / f"XNAS.ITCH.{day}.mbp-10.parquet"
+    if sorted(datasets) == sorted(DEPTH_DATASETS):
+        source = market.DEPTH
+    elif tuple(datasets) == ("XNAS.ITCH",):
+        source = "DATABENTO.XNAS_ITCH"
+    else:
+        raise ValueError(f"No market file source for depth venues: {datasets}")
+    combined = market.resolve(out_dir, day, market.BOOK, source=source)
 
     # Simulator only reads these columns for MBP-10:
     mbp_cols = (
@@ -710,7 +718,7 @@ def fetch_mbp10_multi_venue_combined(
             )
             per_venue_tmp.append(p)
 
-        merged_missing = td_path / f"XNAS.ITCH.{day}.mbp-10.missing.parquet"
+        merged_missing = td_path / "missing.parquet"
         consolidate_mbp10(per_venue_tmp, merged_missing)
         # Row concatenation is safe here only because the two files hold disjoint symbols: each
         # symbol's rows stay contiguous and internally sorted, which is all the Simulator needs
@@ -1025,6 +1033,15 @@ def trades_dataset_for(day: str) -> str:
     return "XNAS.BASIC" if day >= XNAS_BASIC_START else "XNAS.ITCH"
 
 
+def rollup_paths(ohlcv_1s: Path) -> tuple[Path, Path, Path]:
+    """Carry forward a known 1s source. Old prefixes do not establish a publisher."""
+    source, day, _ = market.parse(ohlcv_1s)
+    return tuple(
+        market.resolve(ohlcv_1s.parent, day, kind, source=source or "DERIVED.BARS")
+        for kind in market.BARS[1:]
+    )
+
+
 def download_day(
     *,
     day: str,                  # "YYYY-MM-DD" (treated as US/Eastern session date)
@@ -1041,28 +1058,26 @@ def download_day(
 
     start, end = window.bounds(day)
 
+    # Check every requested destination before spending credits or changing any files.
+    if download_trades:
+        dataset = trades_dataset_for(day)
+        trades_path = market.resolve(out, day, market.TAPE, source="DATABENTO." + dataset.replace(".", "_"))
+    if download_ohlcv1s:
+        ohlcv1s_path = market.resolve(out, day, "ohlcv-1s", source="DATABENTO.BATS_PITCH")
+        bars10s_path, bars1m_path, bars5m_path = rollup_paths(ohlcv1s_path)
+    if download_mbp10:
+        market.resolve(out, day, market.BOOK, source=market.DEPTH)
+
     client = _require_databento().Historical()  # uses DATABENTO_API_KEY env var
-
-    # 1) Near-consolidated tape + bars
-    trades_path = out / f"EQUS.MINI.{day}.trades.parquet"
-    ohlcv1s_path = out / f"EQUS.MINI.{day}.ohlcv-1s.parquet"
-
-    # 2) L2 depth (Nasdaq book)
-    mbp10_path = out / f"XNAS.ITCH.{day}.mbp-10.parquet"
-
-    # 3) Build 10-second bars from 1-second OHLCV
-    bars10s_path = out / f"EQUS.MINI.{day}.ohlcv-10s.parquet"
-    bars1m_path = out / f"EQUS.MINI.{day}.ohlcv-1m.parquet"
-    bars5m_path = out / f"EQUS.MINI.{day}.ohlcv-5m.parquet"
     if download_trades:
         fetch_to_parquet_incremental(
             client,
-            dataset=trades_dataset_for(day),
+            dataset=dataset,
             schema="trades",
             symbols=symbols,
             start=start,
             end=end,
-            out_path=trades_path,  # keep filename EQUS.MINI.<DAY>.trades.parquet for simulator compatibility
+            out_path=trades_path,
             overwrite=overwrite,
         )
     if download_ohlcv1s:
@@ -1074,7 +1089,7 @@ def download_day(
             symbols=symbols,
             start=start,
             end=end,
-            out_path=ohlcv1s_path,  # keep filename EQUS.MINI.<DAY>.ohlcv-1s.parquet for simulator compatibility
+            out_path=ohlcv1s_path,
             overwrite=overwrite,
         )
         # Build derived bars (local resampling, no extra API usage).
@@ -1109,8 +1124,6 @@ def download_day(
                 build_5m_bars_from_ohlcv_1s(ohlcv1s_path, tmp, tz=window.tz, symbols=missing_5m)
                 _merge_parquets_concat([bars5m_path, tmp], bars5m_path)
     if download_mbp10:
-        # Per user requirement: download multiple venues and combine into a single
-        # `XNAS.ITCH.<DAY>.mbp-10.parquet` file for simulator compatibility.
         mbp10_path = fetch_mbp10_multi_venue_combined(
             client,
             symbols=symbols,
@@ -1119,7 +1132,7 @@ def download_day(
             out_dir=out,
             day=day,
             overwrite=overwrite,
-            datasets=("XNAS.ITCH", "EDGX.PITCH", "BATS.PITCH"),
+            datasets=DEPTH_DATASETS,
         )
 
     print("Wrote:")
@@ -1152,22 +1165,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Do NOT download anything. Only build 10s/1m/5m bars from an existing ohlcv-1s parquet in --out-dir.",
     )
-    p.add_argument("--skip-trades", action="store_true", help="Skip EQUS.MINI trades download")
-    p.add_argument("--skip-ohlcv1s", action="store_true", help="Skip EQUS.MINI ohlcv-1s download (and 10s aggregation)")
-    p.add_argument("--skip-mbp10", action="store_true", help="Skip XNAS.ITCH mbp-10 download (saves credits)")
+    p.add_argument("--skip-trades", action="store_true", help="Skip trades download")
+    p.add_argument("--skip-ohlcv1s", action="store_true", help="Skip BATS.PITCH 1s bars and rollups")
+    p.add_argument("--skip-mbp10", action="store_true", help="Skip multi-venue depth download (saves credits)")
     args = p.parse_args()
 
     window = SessionWindow(start_time=args.start_time, end_time=args.end_time, tz=args.tz)
     out = Path(args.out_dir)
     if args.build_derived_only:
         # Build from existing files; no API key required and no network calls.
-        ohlcv1s_path = out / f"EQUS.MINI.{args.day}.ohlcv-1s.parquet"
+        ohlcv1s_path = market.resolve(out, args.day, "ohlcv-1s")
         if not ohlcv1s_path.exists():
             raise FileNotFoundError(f"Missing {ohlcv1s_path}. Nothing to build from.")
 
-        bars10s_path = out / f"EQUS.MINI.{args.day}.ohlcv-10s.parquet"
-        bars1m_path = out / f"EQUS.MINI.{args.day}.ohlcv-1m.parquet"
-        bars5m_path = out / f"EQUS.MINI.{args.day}.ohlcv-5m.parquet"
+        bars10s_path, bars1m_path, bars5m_path = rollup_paths(ohlcv1s_path)
 
         existing_10s = _existing_symbols_in_parquet(bars10s_path) if bars10s_path.exists() else set()
         missing_10s = [s for s in args.symbols if s not in existing_10s] if not args.overwrite else list(args.symbols)

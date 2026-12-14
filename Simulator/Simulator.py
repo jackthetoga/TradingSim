@@ -61,6 +61,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files  # noqa: E402
 
 CONFIGS_DIR = PROJECT_ROOT / "Configs"
 CONFIGS_ALLOWED = {
@@ -8647,7 +8648,7 @@ def _bars_from_tape(
     Aggregate the trade tape into OHLCV bars bucketed at floor(ts / tf_ns) * tf_ns.
 
     During playback the client builds the in-progress bar from these same prints, so historical
-    bars must come from the tape too. The vendor EQUS.MINI OHLCV files only count a subset of
+    bars must come from the tape too. The original vendor OHLCV files only count a subset of
     venues (typically 3-5% of the consolidated tape), so a seek swapped tape-sized bars for
     near-empty ones. Returns None when the tape has no usable prints. Expects ascending trd_ts.
     """
@@ -8743,11 +8744,11 @@ def _load_booktape(symbol: str, day: str, data_dir: Path) -> Dict[str, Any]:
 
 
 def _load_booktape_uncached(symbol: str, day: str, data_dir: Path) -> Dict[str, Any]:
-    mbp_path = data_dir / f"XNAS.ITCH.{day}.mbp-10.parquet"
-    trd_path = data_dir / f"EQUS.MINI.{day}.trades.parquet"
-    if not mbp_path.exists():
+    mbp_path = market_files.resolve(data_dir, day, market_files.BOOK)
+    trd_path = market_files.resolve(data_dir, day, market_files.TAPE)
+    if not mbp_path.is_file():
         raise FileNotFoundError(f"Missing parquet: {mbp_path}")
-    if not trd_path.exists():
+    if not trd_path.is_file():
         raise FileNotFoundError(f"Missing parquet: {trd_path}")
 
     bid_px_cols = [f"bid_px_{i:02d}" for i in range(10)]
@@ -8862,8 +8863,8 @@ def _load_ohlcv(symbol: str, day: str, data_dir: Path, tf: str) -> Dict[str, Any
 
 
 def _load_ohlcv_uncached(symbol: str, day: str, data_dir: Path, tf: str) -> Dict[str, Any]:
-    ohl_path = data_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
-    if not ohl_path.exists():
+    ohl_path = market_files.resolve(data_dir, day, f"ohlcv-{tf}")
+    if not ohl_path.is_file():
         raise FileNotFoundError(f"Missing parquet: {ohl_path} (requested tf={tf})")
 
     # OHLCV timestamp column name differs by dataset/timeframe:
@@ -10104,8 +10105,8 @@ def _drill_bank_dir() -> Path:
 def _drill_tape_uncached(symbol: str, day: str, data_dir: Path):
     import Drills  # Simulator/Drills.py (local module)
 
-    path = data_dir / f"EQUS.MINI.{day}.trades.parquet"
-    if not path.exists():
+    path = market_files.resolve(data_dir, day, market_files.TAPE)
+    if not path.is_file():
         raise FileNotFoundError(f"Missing parquet: {path}")
     try:
         tab = pq.read_table(path, columns=["ts_event", "price", "size"], filters=[("symbol", "=", symbol)])
@@ -10192,7 +10193,7 @@ def _drill_book_fn(data_path: Path):
     loaded: set = set()
 
     def fn(symbol: str, day: str, ts_list: List[int]) -> List[Optional[Dict[str, Any]]]:
-        if not (data_path / f"XNAS.ITCH.{day}.mbp-10.parquet").exists():
+        if not market_files.resolve(data_path, day, market_files.BOOK).is_file():
             return [None] * len(ts_list)
         if (symbol, day) not in loaded and len(loaded) >= _DRILL_BOOK_LOADS_PER_BUILD:
             return [None] * len(ts_list)

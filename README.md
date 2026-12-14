@@ -89,6 +89,14 @@ ported; the React UI uses a fixed, resizable three-column workspace instead.
 
 ## Getting data
 
+Use `market_files.resolve` for a daily file and `market_files.discover` for a catalog.
+New files use `PROVIDER.PRODUCT.YYYY-MM-DD.KIND.parquet`. Legacy `EQUS.MINI`
+and `XNAS.ITCH` prefixes are compatibility names, not evidence of the publisher.
+The resolver reads both layouts and counts symlink aliases once. Do not copy
+aliases as separate files. `market_files.py` is the standalone copy of
+RCTrader's `rcbot/market_files.py`; run `python -m tools.sync_market_files`
+from RCTrader to check that they match.
+
 API keys are read from the environment or a key file (`Data/.databento_key`, `Data/.polygon_key`,
 `Data/.benzinga_key`) — all gitignored. **Never paste a key into a tracked file.**
 

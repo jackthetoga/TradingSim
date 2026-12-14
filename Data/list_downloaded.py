@@ -16,20 +16,17 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import re
 from dataclasses import asdict, dataclass
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import market_files  # noqa: E402
+from typing import Dict, List, Optional, Sequence, Set
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-
-
-DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True)
@@ -50,30 +47,6 @@ class DayInventory:
     ohlcv_10s_path: str
     ohlcv_1m_path: str
     ohlcv_5m_path: str
-
-
-def _discover_days_from_filenames(data_dir: Path) -> List[str]:
-    """
-    Collect days that appear in any of the known naming patterns.
-    """
-    days: Set[str] = set()
-
-    patterns = [
-        "EQUS.MINI.*.trades.parquet",
-        "EQUS.MINI.*.ohlcv-*.parquet",
-        "XNAS.ITCH.*.mbp-10.parquet",
-    ]
-    for pat in patterns:
-        for p in data_dir.glob(pat):
-            parts = p.name.split(".")
-            if len(parts) < 3:
-                continue
-            # EQUS.MINI.<DAY>.* or XNAS.ITCH.<DAY>.*
-            day = parts[2]
-            if DAY_RE.match(day):
-                days.add(day)
-
-    return sorted(days)
 
 
 def _ts_array_to_ns(ts_arr: pa.Array) -> pa.Array:
@@ -110,59 +83,38 @@ def _symbols_from_parquet(path: Path, *, symbol_col: str = "symbol") -> List[str
     return sorted(out)
 
 
-def _pick_best_ohlcv_file(data_dir: Path, day: str) -> Optional[Path]:
-    # Prefer highest-res for symbol discovery.
-    prefs = ("1s", "10s", "1m", "5m")
-    for tf in prefs:
-        p = data_dir / f"EQUS.MINI.{day}.ohlcv-{tf}.parquet"
-        if p.exists():
-            return p
-    return None
-
-
-def _symbols_for_day(data_dir: Path, day: str) -> List[str]:
-    """
-    Prefer OHLCV for symbol list (usually smaller than trades and already used by the Simulator).
-    Fallback to trades if OHLCV is missing.
-    """
-    ohl = _pick_best_ohlcv_file(data_dir, day)
-    if ohl is not None:
-        return _symbols_from_parquet(ohl, symbol_col="symbol")
-    trd = data_dir / f"EQUS.MINI.{day}.trades.parquet"
-    if trd.exists():
-        return _symbols_from_parquet(trd, symbol_col="symbol")
-    return []
-
-
 def scan_inventory(data_dir: Path) -> List[DayInventory]:
     data_dir = Path(data_dir)
-    days = _discover_days_from_filenames(data_dir)
-    out: List[DayInventory] = []
-    for day in days:
-        trades = data_dir / f"EQUS.MINI.{day}.trades.parquet"
-        mbp10 = data_dir / f"XNAS.ITCH.{day}.mbp-10.parquet"
-        o1s = data_dir / f"EQUS.MINI.{day}.ohlcv-1s.parquet"
-        o10s = data_dir / f"EQUS.MINI.{day}.ohlcv-10s.parquet"
-        o1m = data_dir / f"EQUS.MINI.{day}.ohlcv-1m.parquet"
-        o5m = data_dir / f"EQUS.MINI.{day}.ohlcv-5m.parquet"
+    days: Dict[str, Dict[str, Path]] = {}
+    for day, kind, path in market_files.discover(data_dir):
+        days.setdefault(day, {})[kind] = path
 
-        syms = _symbols_for_day(data_dir, day)
+    out: List[DayInventory] = []
+    for day, files in days.items():
+        # Prefer the highest-resolution bars, falling back to trades.
+        source = next((files[k] for k in market_files.BARS if k in files), files.get(market_files.TAPE))
+        syms = _symbols_from_parquet(source) if source else []
+
+        # Keep the expected path in the inventory even when a product is missing.
+        def path_for(kind: str) -> str:
+            return str(files.get(kind) or data_dir / market_files.filename(day, kind))
+
         out.append(
             DayInventory(
                 day=day,
                 symbols=syms,
-                has_trades=trades.exists(),
-                has_mbp10=mbp10.exists(),
-                has_ohlcv_1s=o1s.exists(),
-                has_ohlcv_10s=o10s.exists(),
-                has_ohlcv_1m=o1m.exists(),
-                has_ohlcv_5m=o5m.exists(),
-                trades_path=str(trades),
-                mbp10_path=str(mbp10),
-                ohlcv_1s_path=str(o1s),
-                ohlcv_10s_path=str(o10s),
-                ohlcv_1m_path=str(o1m),
-                ohlcv_5m_path=str(o5m),
+                has_trades=market_files.TAPE in files,
+                has_mbp10=market_files.BOOK in files,
+                has_ohlcv_1s="ohlcv-1s" in files,
+                has_ohlcv_10s="ohlcv-10s" in files,
+                has_ohlcv_1m="ohlcv-1m" in files,
+                has_ohlcv_5m="ohlcv-5m" in files,
+                trades_path=path_for(market_files.TAPE),
+                mbp10_path=path_for(market_files.BOOK),
+                ohlcv_1s_path=path_for("ohlcv-1s"),
+                ohlcv_10s_path=path_for("ohlcv-10s"),
+                ohlcv_1m_path=path_for("ohlcv-1m"),
+                ohlcv_5m_path=path_for("ohlcv-5m"),
             )
         )
     return out

@@ -56,6 +56,7 @@ sys.path.insert(0, str(ROOT / "Simulator"))
 
 from DataCatalog import scan_catalog  # noqa: E402
 import datapaths  # noqa: E402
+import market_files  # noqa: E402
 
 NS = 1_000_000_000
 ET = ZoneInfo("America/New_York")
@@ -167,7 +168,7 @@ def anchor_buy(ex: Dict[str, Any], fills: List[Dict[str, Any]], day: str) -> Opt
 
 def load_tape(data: Path, day: str, symbol: str) -> Tuple[np.ndarray, np.ndarray]:
     tab = pq.read_table(
-        data / f"EQUS.MINI.{day}.trades.parquet", columns=["ts_event", "price"], filters=[("symbol", "=", symbol)],
+        market_files.resolve(data, day, market_files.TAPE), columns=["ts_event", "price"], filters=[("symbol", "=", symbol)],
     )
     ts = tab["ts_event"]
     if pa.types.is_timestamp(ts.type):

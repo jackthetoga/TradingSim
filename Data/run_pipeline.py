@@ -38,17 +38,20 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import datapaths  # noqa: E402  (repo-root module: where data lives, outside the checkout)
+import market_files as market  # noqa: E402
 from typing import Optional, Sequence
 
 # Make sibling modules importable whether run from repo root or Data/.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
 
 import scan_momentum as sm  # noqa: E402
 import fetch_float as ff  # noqa: E402
@@ -139,13 +142,59 @@ def export_clean_tape(out_dir: Path, day: str, rctrader_dir: Path) -> None:
     if not script.exists():
         print(f"[clean] WARNING: {script} not found; {day} was NOT cleaned of TRF phantom prints.")
         return
-    if not (out_dir / f"XNAS.ITCH.{day}.mbp-10.parquet").exists():
+    book = market.resolve(out_dir, day, market.BOOK)
+    if not book.is_file():
         print(f"[clean] WARNING: no mbp-10 book for {day}; the TRF filter needs it, so {day} was NOT cleaned.")
         return
-    # The exporter skips days already in clean/, so drop this day's stale copy to force a rebuild.
-    (out_dir / "clean" / f"EQUS.MINI.{day}.trades.parquet").unlink(missing_ok=True)
-    print(f"[clean] exporting TRF-cleaned tape -> {out_dir / 'clean'}")
-    subprocess.run([sys.executable, str(script), "--src", str(out_dir.resolve())], cwd=rctrader_dir, check=True)
+    tape = market.resolve(out_dir, day, market.TAPE)
+    if not tape.is_file():
+        print(f"[clean] WARNING: no trade tape for {day}; skipping clean export.")
+        return
+
+    clean = out_dir / "clean"
+    source = market.parse(tape).source
+    destination = market.resolve(clean, day, market.TAPE, source=source)
+    if source is None and market.parse(destination).source is not None:
+        raise ValueError(f"Cannot replace {destination} from a tape of unknown origin")
+
+    # The exporter skips existing days. Give it only this session and an empty clean/
+    # so a failed export cannot remove the last good tape or break a legacy symlink.
+    clean.mkdir(exist_ok=True)
+    if clean.samefile(out_dir):
+        raise ValueError("The clean directory must not point to the raw data directory")
+    print(f"[clean] exporting TRF-cleaned tape -> {destination}")
+    with tempfile.TemporaryDirectory(dir=clean, prefix=".refresh-") as temp:
+        stage = Path(temp).resolve()
+        for raw in (book, tape):
+            (stage / raw.name).symlink_to(raw.resolve())
+        subprocess.run([sys.executable, "-B", str(script.resolve()), "--src", str(stage)],
+                       cwd=rctrader_dir, check=True)
+        staged_clean = stage / "clean"
+        fresh = market.resolve(staged_clean, day, market.TAPE, source=source)
+        if not fresh.is_file() or fresh.is_symlink() or not pq.read_metadata(fresh).num_rows:
+            raise RuntimeError(f"Exporter did not produce a clean tape for {day}")
+
+        # Publish the exporter's bars as well. Otherwise a successful refresh
+        # leaves stale charts, or a new day that is invisible to the catalog.
+        bars = []
+        for kind in market.BARS:
+            staged = market.resolve(staged_clean, day, kind)
+            if staged.is_file():
+                if staged.is_symlink() or not pq.read_metadata(staged).num_rows:
+                    raise RuntimeError(f"Invalid staged bars: {staged}")
+                bars.append((staged, market.resolve(clean, day, kind, source="DERIVED.TRADES")))
+        if bars and len(bars) != len(market.BARS):
+            raise RuntimeError(f"Incomplete clean bars for {day}")
+
+        # If the exporter links the book into clean/, point that link at the real
+        # raw file, not at a temporary input that disappears on return.
+        if market.resolve(staged_clean, day, market.BOOK).is_symlink():
+            clean_book = market.resolve(clean, day, market.BOOK, source=market.parse(book).source)
+            if not clean_book.exists():
+                clean_book.symlink_to(os.path.relpath(book.resolve(), clean.resolve()))
+        for staged, dest in bars:
+            staged.replace(dest)
+        fresh.replace(destination)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
